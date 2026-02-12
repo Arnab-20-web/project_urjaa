@@ -2907,327 +2907,300 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       {showOrderDialog && orderDialogData && (
         <div style={{
           position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          background: 'rgba(0, 0, 0, 0.7)',
+          top: 0, left: 0, right: 0, bottom: 0,
+          background: 'rgba(0,0,0,0.72)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
           zIndex: 1000,
+          backdropFilter: 'blur(3px)',
         }}>
           <div style={{
-            background: theme === 'light' ? '#ffffff' : '#1a1a1a',
-            borderRadius: '12px',
-            padding: '2rem',
-            minWidth: '400px',
-            boxShadow: '0 20px 60px rgba(0, 0, 0, 0.5)',
-            border: `1px solid ${cardBorder}`,
+            background: theme === 'light' ? '#ffffff' : '#111114',
+            borderRadius: '14px',
+            width: '390px',
+            boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+            border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.09)' : 'rgba(0,0,0,0.1)'}`,
+            fontFamily: 'Inter, -apple-system, sans-serif',
+            overflow: 'hidden',
           }}>
-            {/* Dialog Header */}
+
+            {/* ── Broker-style colour band at top ── */}
             <div style={{
-              marginBottom: '1.5rem',
-              textAlign: 'center'
+              height: '4px',
+              background: selectedTransactionType === 'SELL'
+                ? 'linear-gradient(90deg,#ef4444,#dc2626)'
+                : selectedTransactionType === 'BUY'
+                  ? 'linear-gradient(90deg,#10b981,#059669)'
+                  : 'linear-gradient(90deg,#3b82f6,#6366f1)',
+              transition: 'background 0.25s ease',
+            }} />
+
+            {/* ── Header: instrument chip + close ── */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '14px 16px 10px',
+              borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}`,
             }}>
-              <h3 style={{
-                margin: '0 0 0.5rem 0',
-                fontSize: '20px',
-                fontWeight: '600',
-                color: textColor
-              }}>
-                Place Order
-              </h3>
-              <div style={{
-                fontSize: '13px',
-                color: subtleTextColor
-              }}>
-                Select your action
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                {/* Instrument badge */}
+                <span style={{
+                  background: theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)',
+                  border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.1)'}`,
+                  borderRadius: '6px',
+                  padding: '3px 8px',
+                  fontSize: '13px',
+                  fontWeight: '700',
+                  color: textColor,
+                  letterSpacing: '0.3px',
+                }}>
+                  {orderDialogData.instrument}
+                </span>
+                {/* Strike badge */}
+                <span style={{
+                  fontSize: '16px', fontWeight: '700', color: textColor,
+                }}>
+                  {orderDialogData.strike}
+                </span>
+                {/* CE/PE chip */}
+                <span style={{
+                  background: orderDialogData.optionType === 'CE'
+                    ? 'rgba(59,130,246,0.15)' : 'rgba(239,68,68,0.15)',
+                  border: `1px solid ${orderDialogData.optionType === 'CE' ? 'rgba(59,130,246,0.4)' : 'rgba(239,68,68,0.4)'}`,
+                  borderRadius: '5px',
+                  padding: '2px 7px',
+                  fontSize: '12px',
+                  fontWeight: '700',
+                  color: orderDialogData.optionType === 'CE' ? '#3b82f6' : '#ef4444',
+                  letterSpacing: '0.5px',
+                }}>
+                  {orderDialogData.optionType === 'CE' ? 'CALL' : 'PUT'}
+                </span>
+              </div>
+              {/* Close X */}
+              <button
+                onClick={() => { setShowOrderDialog(false); setOrderDialogData(null); setDialogLotMultiplier(1); setSelectedTransactionType(null); }}
+                style={{
+                  width: '26px', height: '26px', borderRadius: '6px',
+                  background: 'transparent',
+                  border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.1)'}`,
+                  color: subtleTextColor, fontSize: '14px', cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  transition: 'all 0.15s',
+                }}
+                onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.12)'; e.currentTarget.style.color = '#ef4444'; e.currentTarget.style.borderColor = 'rgba(239,68,68,0.3)'; }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = subtleTextColor; e.currentTarget.style.borderColor = theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.1)'; }}
+              >✕</button>
+            </div>
+
+            {/* ── Expiry + LTP row ── */}
+            <div style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '10px 16px',
+              borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}`,
+            }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                <span style={{ fontSize: '10px', color: subtleTextColor, textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: '600' }}>Expiry</span>
+                <span style={{ fontSize: '13px', fontWeight: '600', color: textColor }}>{orderDialogData.expiry}</span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', alignItems: 'flex-end' }}>
+                <span style={{ fontSize: '10px', color: subtleTextColor, textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: '600' }}>LTP</span>
+                <span style={{ fontSize: '18px', fontWeight: '700', color: '#10b981', fontVariantNumeric: 'tabular-nums' }}>₹{orderDialogData.ltp.toFixed(2)}</span>
               </div>
             </div>
 
-            {/* Order Details */}
-            <div style={{
-              background: cardBg,
-              borderRadius: '8px',
-              padding: '1.25rem',
-              marginBottom: '1.5rem',
-              border: `1px solid ${cardBorder}`,
-            }}>
-              <div style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '0.75rem'
-              }}>
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center'
-                }}>
-                  <span style={{ fontSize: '13px', color: subtleTextColor }}>Instrument:</span>
-                  <span style={{ fontSize: '14px', fontWeight: '600', color: textColor }}>
-                    {orderDialogData.instrument}
+            {/* ── Qty / Lots control ── */}
+            <div style={{ padding: '12px 16px', borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}` }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
+                <div>
+                  <span style={{ fontSize: '12px', fontWeight: '700', color: textColor }}>Lots</span>
+                  <span style={{ fontSize: '11px', color: subtleTextColor, marginLeft: '6px' }}>
+                    1 lot = {getLotSizeByName(orderDialogData.instrument)} qty
                   </span>
                 </div>
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center'
-                }}>
-                  <span style={{ fontSize: '13px', color: subtleTextColor }}>Strike:</span>
-                  <span style={{ fontSize: '14px', fontWeight: '600', color: textColor }}>
-                    {orderDialogData.strike}
-                  </span>
-                </div>
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center'
-                }}>
-                  <span style={{ fontSize: '13px', color: subtleTextColor }}>Option Type:</span>
-                  <span style={{
-                    fontSize: '14px',
-                    fontWeight: '600',
-                    color: orderDialogData.optionType === 'CE' ? '#3b82f6' : '#ef4444'
-                  }}>
-                    {orderDialogData.optionType === 'CE' ? 'CALL' : 'PUT'}
-                  </span>
-                </div>
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center'
-                }}>
-                  <span style={{ fontSize: '13px', color: subtleTextColor }}>Expiry:</span>
-                  <span style={{ fontSize: '14px', fontWeight: '600', color: textColor }}>
-                    {orderDialogData.expiry}
-                  </span>
-                </div>
-                {/* Lot Size Selector */}
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  paddingTop: '0.5rem',
-                  borderTop: `1px solid ${cardBorder}`,
-                }}>
-                  <div>
-                    <div style={{ fontSize: '13px', color: subtleTextColor, fontWeight: '600' }}>Lots</div>
-                    <div style={{ fontSize: '11px', color: subtleTextColor, marginTop: '2px' }}>
-                      1 lot = {getLotSizeByName(orderDialogData.instrument)} qty
-                    </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <button
+                    onClick={() => setDialogLotMultiplier(prev => Math.max(1, prev - 1))}
+                    style={{
+                      width: '28px', height: '28px', borderRadius: '7px',
+                      background: theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)',
+                      border: `1px solid ${cardBorder}`,
+                      color: textColor, fontSize: '17px', cursor: 'pointer',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      fontWeight: '600', transition: 'background 0.15s',
+                    }}
+                    onMouseEnter={e => { e.currentTarget.style.background = theme === 'dark' ? 'rgba(255,255,255,0.13)' : 'rgba(0,0,0,0.1)'; }}
+                    onMouseLeave={e => { e.currentTarget.style.background = theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)'; }}
+                  >−</button>
+                  <div style={{ textAlign: 'center', minWidth: '52px' }}>
+                    <div style={{ fontSize: '20px', fontWeight: '700', color: textColor, lineHeight: 1 }}>{dialogLotMultiplier}</div>
+                    <div style={{ fontSize: '10px', color: '#10b981', fontWeight: '600', marginTop: '2px' }}>= {dialogLotMultiplier * getLotSizeByName(orderDialogData.instrument)} qty</div>
                   </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
-                    {/* − / counter / + row */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                      <button
-                        onClick={() => setDialogLotMultiplier(prev => Math.max(1, prev - 1))}
-                        style={{
-                          width: '28px', height: '28px', borderRadius: '6px',
-                          background: 'rgba(255,255,255,0.08)', border: `1px solid ${cardBorder}`,
-                          color: textColor, fontSize: '16px', cursor: 'pointer',
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                        }}
-                      >−</button>
-                      <div style={{ textAlign: 'center', minWidth: '60px' }}>
-                        <div style={{ fontSize: '18px', fontWeight: '700', color: textColor }}>
-                          {dialogLotMultiplier}
-                        </div>
-                        <div style={{ fontSize: '11px', color: '#10b981', fontWeight: '600' }}>
-                          = {dialogLotMultiplier * getLotSizeByName(orderDialogData.instrument)} qty
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => setDialogLotMultiplier(prev => prev + 1)}
-                        style={{
-                          width: '28px', height: '28px', borderRadius: '6px',
-                          background: 'rgba(255,255,255,0.08)', border: `1px solid ${cardBorder}`,
-                          color: textColor, fontSize: '16px', cursor: 'pointer',
-                          display: 'flex', alignItems: 'center', justifyContent: 'center',
-                        }}
-                      >+</button>
-                    </div>
-                    {/* Bulk lot preset buttons */}
-                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px', justifyContent: 'flex-end' }}>
-                      {[1, 10, 15, 20, 25, 50, 100, 200].map(preset => (
-                        <button
-                          key={preset}
-                          onClick={() => setDialogLotMultiplier(preset)}
-                          style={{
-                            padding: '3px 9px',
-                            borderRadius: '5px',
-                            border: dialogLotMultiplier === preset
-                              ? '1.5px solid #3b82f6'
-                              : `1px solid ${cardBorder}`,
-                            background: dialogLotMultiplier === preset
-                              ? 'rgba(59,130,246,0.18)'
-                              : 'rgba(255,255,255,0.05)',
-                            color: dialogLotMultiplier === preset ? '#3b82f6' : subtleTextColor,
-                            fontSize: '12px',
-                            fontWeight: '600',
-                            cursor: 'pointer',
-                            transition: 'all 0.15s',
-                          }}
-                        >
-                          {preset}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+                  <button
+                    onClick={() => setDialogLotMultiplier(prev => prev + 1)}
+                    style={{
+                      width: '28px', height: '28px', borderRadius: '7px',
+                      background: theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)',
+                      border: `1px solid ${cardBorder}`,
+                      color: textColor, fontSize: '17px', cursor: 'pointer',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
+                      fontWeight: '600', transition: 'background 0.15s',
+                    }}
+                    onMouseEnter={e => { e.currentTarget.style.background = theme === 'dark' ? 'rgba(255,255,255,0.13)' : 'rgba(0,0,0,0.1)'; }}
+                    onMouseLeave={e => { e.currentTarget.style.background = theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)'; }}
+                  >+</button>
                 </div>
-
-                <div style={{
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                }}>
-                  <span style={{ fontSize: '13px', color: subtleTextColor }}>LTP:</span>
-                  <span style={{
-                    fontSize: '18px',
-                    fontWeight: '700',
-                    color: '#10b981'
-                  }}>
-                    ₹{orderDialogData.ltp.toFixed(2)}
-                  </span>
-                </div>
+              </div>
+              {/* Preset chips */}
+              <div style={{ display: 'flex', gap: '5px', flexWrap: 'wrap' }}>
+                {[1, 10, 15, 20, 25, 50, 100, 200].map(preset => (
+                  <button
+                    key={preset}
+                    onClick={() => setDialogLotMultiplier(preset)}
+                    style={{
+                      padding: '4px 10px',
+                      borderRadius: '6px',
+                      border: dialogLotMultiplier === preset
+                        ? '1.5px solid #3b82f6'
+                        : `1px solid ${cardBorder}`,
+                      background: dialogLotMultiplier === preset
+                        ? 'rgba(59,130,246,0.2)'
+                        : theme === 'dark' ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)',
+                      color: dialogLotMultiplier === preset ? '#3b82f6' : subtleTextColor,
+                      fontSize: '12px', fontWeight: '600',
+                      cursor: 'pointer', transition: 'all 0.12s',
+                    }}
+                  >{preset}</button>
+                ))}
               </div>
             </div>
 
-            {/* Step 1: Select BUY or SELL */}
-            <div style={{ marginBottom: '4px' }}>
-              <div style={{ fontSize: '12px', color: subtleTextColor, marginBottom: '8px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                Step 1: Select Direction
-              </div>
-              <div style={{ display: 'flex', gap: '10px' }}>
+            {/* ── BUY / SELL toggle ── */}
+            <div style={{ padding: '12px 16px', borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}` }}>
+              <div style={{ display: 'flex', gap: '8px' }}>
                 <button
                   onClick={() => setSelectedTransactionType('BUY')}
                   style={{
-                    flex: 1,
-                    padding: '0.75rem',
+                    flex: 1, padding: '10px',
                     background: selectedTransactionType === 'BUY'
-                      ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)'
-                      : 'transparent',
+                      ? 'linear-gradient(135deg,#10b981,#059669)' : 'transparent',
                     border: selectedTransactionType === 'BUY'
-                      ? 'none'
-                      : '1.5px solid rgba(16,185,129,0.5)',
+                      ? '1.5px solid #10b981' : '1.5px solid rgba(16,185,129,0.35)',
                     borderRadius: '8px',
-                    color: selectedTransactionType === 'BUY' ? '#ffffff' : '#10b981',
-                    fontSize: '15px',
-                    fontWeight: '700',
+                    color: selectedTransactionType === 'BUY' ? '#fff' : '#10b981',
+                    fontSize: '14px', fontWeight: '700',
                     cursor: 'pointer',
-                    boxShadow: selectedTransactionType === 'BUY' ? '0 4px 12px rgba(16,185,129,0.4)' : 'none',
-                    transition: 'all 0.2s ease',
+                    boxShadow: selectedTransactionType === 'BUY' ? '0 3px 10px rgba(16,185,129,0.35)' : 'none',
+                    transition: 'all 0.18s ease',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
                   }}
                 >
-                  🟢 BUY
+                  <span style={{
+                    width: '8px', height: '8px', borderRadius: '50%',
+                    background: selectedTransactionType === 'BUY' ? '#fff' : '#10b981',
+                    display: 'inline-block', flexShrink: 0,
+                    boxShadow: selectedTransactionType === 'BUY' ? '0 0 5px rgba(255,255,255,0.6)' : 'none',
+                  }} />
+                  BUY
                 </button>
                 <button
                   onClick={() => setSelectedTransactionType('SELL')}
                   style={{
-                    flex: 1,
-                    padding: '0.75rem',
+                    flex: 1, padding: '10px',
                     background: selectedTransactionType === 'SELL'
-                      ? 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)'
-                      : 'transparent',
+                      ? 'linear-gradient(135deg,#ef4444,#dc2626)' : 'transparent',
                     border: selectedTransactionType === 'SELL'
-                      ? 'none'
-                      : '1.5px solid rgba(239,68,68,0.5)',
+                      ? '1.5px solid #ef4444' : '1.5px solid rgba(239,68,68,0.35)',
                     borderRadius: '8px',
-                    color: selectedTransactionType === 'SELL' ? '#ffffff' : '#ef4444',
-                    fontSize: '15px',
-                    fontWeight: '700',
+                    color: selectedTransactionType === 'SELL' ? '#fff' : '#ef4444',
+                    fontSize: '14px', fontWeight: '700',
                     cursor: 'pointer',
-                    boxShadow: selectedTransactionType === 'SELL' ? '0 4px 12px rgba(239,68,68,0.4)' : 'none',
-                    transition: 'all 0.2s ease',
+                    boxShadow: selectedTransactionType === 'SELL' ? '0 3px 10px rgba(239,68,68,0.35)' : 'none',
+                    transition: 'all 0.18s ease',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px',
                   }}
                 >
-                  🔴 SELL
+                  <span style={{
+                    width: '8px', height: '8px', borderRadius: '50%',
+                    background: selectedTransactionType === 'SELL' ? '#fff' : '#ef4444',
+                    display: 'inline-block', flexShrink: 0,
+                    boxShadow: selectedTransactionType === 'SELL' ? '0 0 5px rgba(255,255,255,0.6)' : 'none',
+                  }} />
+                  SELL
                 </button>
               </div>
             </div>
 
-            {/* Step 2: Choose destination */}
-            <div>
-              <div style={{ fontSize: '12px', color: subtleTextColor, marginBottom: '8px', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                Step 2: Send To
+            {/* ── Send To ── */}
+            <div style={{ padding: '12px 16px 16px' }}>
+              <div style={{ fontSize: '10px', color: subtleTextColor, textTransform: 'uppercase', letterSpacing: '0.5px', fontWeight: '700', marginBottom: '8px' }}>
+                Send To
               </div>
-              <div style={{ display: 'flex', gap: '10px' }}>
+              <div style={{ display: 'flex', gap: '8px' }}>
+                {/* MTM button */}
                 <button
                   onClick={handleSendToMTM}
                   disabled={!selectedTransactionType}
                   style={{
-                    flex: 1,
-                    padding: '0.75rem',
-                    background: selectedTransactionType ? 'rgba(139,92,246,0.15)' : 'rgba(139,92,246,0.05)',
-                    border: `1.5px solid ${selectedTransactionType ? 'rgba(139,92,246,0.6)' : 'rgba(139,92,246,0.2)'}`,
-                    borderRadius: '8px',
-                    color: selectedTransactionType ? '#a78bfa' : 'rgba(167,139,250,0.4)',
-                    fontSize: '13px',
-                    fontWeight: '700',
+                    flex: 1, padding: '11px 8px',
+                    background: selectedTransactionType ? 'rgba(139,92,246,0.12)' : 'transparent',
+                    border: `1.5px solid ${selectedTransactionType ? 'rgba(139,92,246,0.55)' : 'rgba(139,92,246,0.15)'}`,
+                    borderRadius: '9px',
+                    color: selectedTransactionType ? '#a78bfa' : 'rgba(167,139,250,0.3)',
+                    fontSize: '13px', fontWeight: '700',
                     cursor: selectedTransactionType ? 'pointer' : 'not-allowed',
-                    transition: 'all 0.2s ease',
+                    transition: 'all 0.18s ease',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '7px',
                   }}
+                  onMouseEnter={e => { if (selectedTransactionType) { e.currentTarget.style.background = 'rgba(139,92,246,0.2)'; e.currentTarget.style.borderColor = 'rgba(139,92,246,0.75)'; } }}
+                  onMouseLeave={e => { if (selectedTransactionType) { e.currentTarget.style.background = 'rgba(139,92,246,0.12)'; e.currentTarget.style.borderColor = 'rgba(139,92,246,0.55)'; } }}
                 >
-                  📊 MTM
+                  {/* Mini bar-chart icon */}
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" style={{ opacity: selectedTransactionType ? 1 : 0.35 }}>
+                    <rect x="1" y="7" width="2.5" height="6" rx="1" fill="currentColor" opacity="0.7"/>
+                    <rect x="5.25" y="4" width="2.5" height="9" rx="1" fill="currentColor" opacity="0.85"/>
+                    <rect x="9.5" y="1" width="2.5" height="12" rx="1" fill="currentColor"/>
+                  </svg>
+                  MTM
                 </button>
+                {/* Basket button */}
                 <button
                   onClick={handleSendToBasket}
                   disabled={!selectedTransactionType}
                   style={{
-                    flex: 1,
-                    padding: '0.75rem',
-                    background: selectedTransactionType ? 'rgba(59,130,246,0.15)' : 'rgba(59,130,246,0.05)',
-                    border: `1.5px solid ${selectedTransactionType ? 'rgba(59,130,246,0.6)' : 'rgba(59,130,246,0.2)'}`,
-                    borderRadius: '8px',
-                    color: selectedTransactionType ? '#3b82f6' : 'rgba(59,130,246,0.4)',
-                    fontSize: '13px',
-                    fontWeight: '700',
+                    flex: 1, padding: '11px 8px',
+                    background: selectedTransactionType ? 'rgba(59,130,246,0.12)' : 'transparent',
+                    border: `1.5px solid ${selectedTransactionType ? 'rgba(59,130,246,0.55)' : 'rgba(59,130,246,0.15)'}`,
+                    borderRadius: '9px',
+                    color: selectedTransactionType ? '#3b82f6' : 'rgba(59,130,246,0.3)',
+                    fontSize: '13px', fontWeight: '700',
                     cursor: selectedTransactionType ? 'pointer' : 'not-allowed',
-                    transition: 'all 0.2s ease',
+                    transition: 'all 0.18s ease',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '7px',
                   }}
+                  onMouseEnter={e => { if (selectedTransactionType) { e.currentTarget.style.background = 'rgba(59,130,246,0.2)'; e.currentTarget.style.borderColor = 'rgba(59,130,246,0.75)'; } }}
+                  onMouseLeave={e => { if (selectedTransactionType) { e.currentTarget.style.background = 'rgba(59,130,246,0.12)'; e.currentTarget.style.borderColor = 'rgba(59,130,246,0.55)'; } }}
                 >
-                  🧺 Basket
+                  <svg width="14" height="14" viewBox="0 0 14 14" fill="none" style={{ opacity: selectedTransactionType ? 1 : 0.35 }}>
+                    <path d="M2 3.5h10l-1.2 5.5a1 1 0 01-.98.8H4.18a1 1 0 01-.98-.8L2 3.5z" stroke="currentColor" strokeWidth="1.3" fill="none" strokeLinejoin="round"/>
+                    <path d="M1 2h1.5l.5 1.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+                    <circle cx="5" cy="12" r="0.8" fill="currentColor"/>
+                    <circle cx="9" cy="12" r="0.8" fill="currentColor"/>
+                  </svg>
+                  Basket
                 </button>
               </div>
               {!selectedTransactionType && (
-                <div style={{ fontSize: '11px', color: subtleTextColor, marginTop: '6px', textAlign: 'center' }}>
+                <div style={{ fontSize: '11px', color: subtleTextColor, marginTop: '7px', textAlign: 'center', opacity: 0.7 }}>
                   Select BUY or SELL first
                 </div>
               )}
             </div>
 
-            {/* Cancel Button */}
-            <button
-              onClick={() => {
-                setShowOrderDialog(false);
-                setOrderDialogData(null);
-                setDialogLotMultiplier(1);
-                setSelectedTransactionType(null);
-              }}
-              style={{
-                width: '100%',
-                marginTop: '8px',
-                padding: '0.75rem',
-                background: 'transparent',
-                border: `1px solid ${cardBorder}`,
-                borderRadius: '8px',
-                color: subtleTextColor,
-                fontSize: '13px',
-                fontWeight: '500',
-                cursor: 'pointer',
-                transition: 'all 0.2s ease',
-              }}
-              onMouseEnter={(e) => {
-                e.currentTarget.style.background = cardBg;
-                e.currentTarget.style.color = textColor;
-              }}
-              onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'transparent';
-                e.currentTarget.style.color = subtleTextColor;
-              }}
-            >
-              Cancel
-            </button>
           </div>
         </div>
       )}
