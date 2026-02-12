@@ -14,8 +14,8 @@ function isMarketOpen(): boolean {
 }
 
 interface NavbarProps {
-  currentView: 'home' | 'dashboard' | 'spread' | 'exposure' | 'optionchain' | 'ratiospread' | 'profile' | 'oipane';
-  onNavigate: (view: 'home' | 'dashboard' | 'spread' | 'exposure' | 'optionchain' | 'ratiospread' | 'profile' | 'oipane') => void;
+  currentView: 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane';
+  onNavigate: (view: 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane') => void;
   isMcxEnabled: boolean;
   onMcxToggle: (enabled: boolean) => void;
   theme: 'light' | 'dark';
@@ -131,11 +131,7 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
         <div style={{
           display: 'flex',
           gap: '0.5rem',
-          alignItems: 'center',
-          background: subtleBg,
-          padding: '4px',
-          borderRadius: '8px',
-          border: `1px solid ${theme === 'light' ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)'}`
+          alignItems: 'center'
         }}>
           <button onClick={() => onNavigate('home')} style={{
             color: currentView === 'home' ? textColor : subtleTextColor,
@@ -181,49 +177,27 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
           }}>
             Dashboard
           </button>
-          <button onClick={() => onNavigate('spread')} style={{
-            color: currentView === 'spread' ? textColor : subtleTextColor,
+          <button onClick={() => onNavigate('analyzer')} style={{
+            color: currentView === 'analyzer' ? textColor : subtleTextColor,
             textDecoration: 'none',
             fontSize: '13px',
             fontWeight: '500',
             padding: '8px 14px',
             borderRadius: '6px',
-            background: currentView === 'spread'
+            background: currentView === 'analyzer'
               ? theme === 'light'
                 ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.04) 100%)'
                 : 'linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.08) 100%)'
               : 'transparent',
-            backdropFilter: currentView === 'spread' ? 'blur(10px)' : 'none',
+            backdropFilter: currentView === 'analyzer' ? 'blur(10px)' : 'none',
             transition: 'all 0.2s ease',
-            border: currentView === 'spread'
+            border: currentView === 'analyzer'
               ? theme === 'light' ? '1px solid rgba(0, 0, 0, 0.12)' : '1px solid rgba(255, 255, 255, 0.12)'
               : '1px solid transparent',
             cursor: 'pointer',
-            boxShadow: currentView === 'spread' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
+            boxShadow: currentView === 'analyzer' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
           }}>
-            Spread Analyzer
-          </button>
-          <button onClick={() => onNavigate('exposure')} style={{
-            color: currentView === 'exposure' ? textColor : subtleTextColor,
-            textDecoration: 'none',
-            fontSize: '13px',
-            fontWeight: '500',
-            padding: '8px 14px',
-            borderRadius: '6px',
-            background: currentView === 'exposure'
-              ? theme === 'light'
-                ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.04) 100%)'
-                : 'linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.08) 100%)'
-              : 'transparent',
-            backdropFilter: currentView === 'exposure' ? 'blur(10px)' : 'none',
-            transition: 'all 0.2s ease',
-            border: currentView === 'exposure'
-              ? theme === 'light' ? '1px solid rgba(0, 0, 0, 0.12)' : '1px solid rgba(255, 255, 255, 0.12)'
-              : '1px solid transparent',
-            cursor: 'pointer',
-            boxShadow: currentView === 'exposure' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
-          }}>
-            Exposure Analyzer
+            Analyzer
           </button>
           <button onClick={() => onNavigate('optionchain')} style={{
             color: currentView === 'optionchain' ? textColor : subtleTextColor,
@@ -246,28 +220,6 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
             boxShadow: currentView === 'optionchain' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
           }}>
             Option Chain
-          </button>
-          <button onClick={() => onNavigate('ratiospread')} style={{
-            color: currentView === 'ratiospread' ? textColor : subtleTextColor,
-            textDecoration: 'none',
-            fontSize: '13px',
-            fontWeight: '500',
-            padding: '8px 14px',
-            borderRadius: '6px',
-            background: currentView === 'ratiospread'
-              ? theme === 'light'
-                ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.04) 100%)'
-                : 'linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.08) 100%)'
-              : 'transparent',
-            backdropFilter: currentView === 'ratiospread' ? 'blur(10px)' : 'none',
-            transition: 'all 0.2s ease',
-            border: currentView === 'ratiospread'
-              ? theme === 'light' ? '1px solid rgba(0, 0, 0, 0.12)' : '1px solid rgba(255, 255, 255, 0.12)'
-              : '1px solid transparent',
-            cursor: 'pointer',
-            boxShadow: currentView === 'ratiospread' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
-          }}>
-            Ratio Spread Analyzer
           </button>
           <button onClick={() => onNavigate('oipane')} style={{
             color: currentView === 'oipane' ? textColor : subtleTextColor,

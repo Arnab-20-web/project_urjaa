@@ -115,6 +115,8 @@ interface SelectedInstrumentConfig {
   expiries: string[];
 }
 
+const SESSION_TOKEN_KEY = 'optionlogy_upstox_token';
+
 export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnalyzerProps = {}) {
   // Theme colors
   const bgColor = theme === 'light' ? '#f8f9fa' : '#0a0a0a';
@@ -127,6 +129,10 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
 
   const [data, setData] = useState<StrikePriceData[]>([]);
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+
+  // Token modal state
+  const [showTokenModal, setShowTokenModal] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
 
   // Refs for DataEditor grids
   const gridRef1 = useRef<any>(null);
@@ -477,25 +483,15 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     console.log('📊 RatioSpreadAnalyzer - Instruments count:', instruments.length);
   }, [instruments]);
 
-  // Fetch Upstox token on mount
+  // Token init — check sessionStorage first, else show modal
   useEffect(() => {
-    const fetchToken = async () => {
-      try {
-        const response = await fetch('http://localhost:8080/api/config');
-        const result = await response.json();
-
-        if (result.success && result.data && result.data.upstox_token) {
-          setUpstoxToken(result.data.upstox_token);
-          console.log('RatioSpreadAnalyzer - ✅ Upstox token received');
-        } else {
-          console.warn('RatioSpreadAnalyzer - Upstox token not found in config');
-        }
-      } catch (error) {
-        console.error('RatioSpreadAnalyzer - Failed to fetch Upstox token:', error);
-      }
-    };
-
-    fetchToken();
+    const saved = sessionStorage.getItem(SESSION_TOKEN_KEY);
+    if (saved) {
+      setUpstoxToken(saved);
+      console.log('RatioSpreadAnalyzer - ✅ Token restored from session');
+    } else {
+      setShowTokenModal(true);
+    }
   }, []);
 
   // Handler for instrument selection change
@@ -2002,6 +1998,116 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       background: bgColor,
       paddingTop: '50px'
     }}>
+      {/* ── Auth Token Modal ── */}
+      {showTokenModal && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 9000,
+          background: 'rgba(0,0,0,0.75)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}>
+          <div style={{
+            background: theme === 'dark' ? '#18181b' : '#ffffff',
+            border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.12)'}`,
+            borderRadius: '14px',
+            padding: '32px',
+            width: '460px',
+            maxWidth: '94vw',
+            boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+            fontFamily: 'Inter, -apple-system, sans-serif',
+          }}>
+            {/* Header */}
+            <div style={{ marginBottom: '24px' }}>
+              <div style={{ fontSize: '18px', fontWeight: '700', color: theme === 'dark' ? '#f1f5f9' : '#111827', marginBottom: '6px' }}>
+                Connect to Upstox
+              </div>
+              <div style={{ fontSize: '13px', color: theme === 'dark' ? '#6b7280' : '#9ca3af', lineHeight: '1.5' }}>
+                Enter your Upstox access token to enable live market data. This will be saved for your current browser session.
+              </div>
+            </div>
+
+            {/* Token input */}
+            <div style={{ marginBottom: '8px' }}>
+              <label style={{ fontSize: '12px', fontWeight: '600', color: theme === 'dark' ? '#9ca3af' : '#6b7280', display: 'block', marginBottom: '6px', letterSpacing: '0.4px', textTransform: 'uppercase' }}>
+                Access Token
+              </label>
+              <textarea
+                rows={3}
+                placeholder="Paste your Upstox access token here..."
+                value={tokenInput}
+                onChange={e => setTokenInput(e.target.value)}
+                style={{
+                  width: '100%', boxSizing: 'border-box',
+                  background: theme === 'dark' ? '#0f0f12' : '#f9fafb',
+                  border: `1.5px solid ${tokenInput.length > 10 ? 'rgba(59,130,246,0.5)' : (theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.15)')}`,
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                  fontSize: '12px',
+                  fontFamily: 'monospace',
+                  color: theme === 'dark' ? '#e2e8f0' : '#111827',
+                  resize: 'none',
+                  outline: 'none',
+                  lineHeight: '1.6',
+                  transition: 'border-color 0.15s',
+                }}
+                autoFocus
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && tokenInput.trim().length > 10) {
+                    e.preventDefault();
+                    const token = tokenInput.trim();
+                    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+                    setUpstoxToken(token);
+                    setShowTokenModal(false);
+                    setTokenInput('');
+                  }
+                }}
+              />
+              <div style={{ fontSize: '11px', color: theme === 'dark' ? '#4b5563' : '#9ca3af', marginTop: '5px' }}>
+                Press Enter or click Connect to save for this session
+              </div>
+            </div>
+
+            {/* Buttons */}
+            <div style={{ display: 'flex', gap: '10px', marginTop: '20px' }}>
+              <button
+                onClick={() => {
+                  const token = tokenInput.trim();
+                  if (token.length < 10) return;
+                  sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+                  setUpstoxToken(token);
+                  setShowTokenModal(false);
+                  setTokenInput('');
+                }}
+                disabled={tokenInput.trim().length < 10}
+                style={{
+                  flex: 1, padding: '11px',
+                  background: tokenInput.trim().length >= 10 ? '#2563eb' : 'rgba(37,99,235,0.3)',
+                  border: 'none', borderRadius: '8px',
+                  color: '#fff', fontSize: '14px', fontWeight: '700',
+                  cursor: tokenInput.trim().length >= 10 ? 'pointer' : 'not-allowed',
+                  transition: 'background 0.15s',
+                }}
+              >
+                Connect
+              </button>
+              <button
+                onClick={() => setShowTokenModal(false)}
+                style={{
+                  padding: '11px 20px',
+                  background: 'transparent',
+                  border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.12)'}`,
+                  borderRadius: '8px',
+                  color: theme === 'dark' ? '#6b7280' : '#9ca3af',
+                  fontSize: '13px', fontWeight: '600',
+                  cursor: 'pointer',
+                }}
+              >
+                Skip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Header Controls - Compact Figma Style */}
       <div style={{
         padding: '0.65rem 1rem',
@@ -2267,6 +2373,31 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
               {isConnected ? 'Live' : 'Offline'}
             </span>
           </div>
+
+          {/* Token button — shows key icon, opens modal to change token */}
+          <button
+            onClick={() => { setTokenInput(upstoxToken); setShowTokenModal(true); }}
+            title={upstoxToken ? 'Token active — click to change' : 'No token — click to set'}
+            style={{
+              display: 'flex', alignItems: 'center', gap: '5px',
+              padding: '6px 10px',
+              background: 'transparent',
+              border: `1px solid ${upstoxToken ? 'rgba(59,130,246,0.35)' : 'rgba(239,68,68,0.4)'}`,
+              borderRadius: '6px',
+              color: upstoxToken ? '#3b82f6' : '#ef4444',
+              fontSize: '11px', fontWeight: '600',
+              cursor: 'pointer', transition: 'all 0.15s',
+            }}
+            onMouseEnter={e => { e.currentTarget.style.background = upstoxToken ? 'rgba(59,130,246,0.08)' : 'rgba(239,68,68,0.08)'; }}
+            onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; }}
+          >
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+              <circle cx="4.5" cy="4.5" r="2.5" stroke="currentColor" strokeWidth="1.3"/>
+              <path d="M6.5 6.5L10 10" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+              <path d="M8 9.5H10M9 8.5V10.5" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round"/>
+            </svg>
+            {upstoxToken ? 'Token' : 'Set Token'}
+          </button>
 
           {/* Debug Status - Compact */}
           {instruments.length > 0 && (
