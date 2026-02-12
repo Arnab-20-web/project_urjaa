@@ -1,0 +1,18 @@
+{
+  "name": "dev-launcher",
+  "version": "1.0.0",
+  "description": "Development launcher for frontend and backend",
+  "scripts": {
+    "setup": "node setup-env.js",
+    "dev": "node setup-env.js && concurrently \"npm run backend\" \"npm run frontend\" --names \"BACKEND,FRONTEND\" --prefix-colors \"bgBlue.bold,bgMagenta.bold\"",
+    "backend": "cd backend-go && go build -o server.exe main.go && .\\server.exe",
+    "frontend": "cd frontend-beta && npm run dev",
+    "dev:skip-setup": "concurrently \"npm run backend\" \"npm run frontend\" --names \"BACKEND,FRONTEND\" --prefix-colors \"bgBlue.bold,bgMagenta.bold\""
+  },
+  "dependencies": {
+    "lightweight-charts": "^5.1.0"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}

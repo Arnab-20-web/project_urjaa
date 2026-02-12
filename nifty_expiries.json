@@ -1,0 +1,420 @@
+{
+  "generated_at": "2026-01-19 19:18:36",
+  "total_expiries": 46,
+  "expiries": [
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-01-20",
+      "adjusted_date": "2026-01-20",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "January 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-01-27",
+      "adjusted_date": "2026-01-27",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "January 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-02-03",
+      "adjusted_date": "2026-02-03",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "February 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-02-10",
+      "adjusted_date": "2026-02-10",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "February 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-02-17",
+      "adjusted_date": "2026-02-17",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "February 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-02-24",
+      "adjusted_date": "2026-02-24",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "February 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-03-03",
+      "adjusted_date": "2026-03-02",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "March 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-03-10",
+      "adjusted_date": "2026-03-10",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "March 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-03-17",
+      "adjusted_date": "2026-03-17",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "March 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 5,
+      "original_date": "2026-03-31",
+      "adjusted_date": "2026-03-30",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "March 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-04-07",
+      "adjusted_date": "2026-04-07",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "April 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-04-14",
+      "adjusted_date": "2026-04-13",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "April 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-04-21",
+      "adjusted_date": "2026-04-21",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "April 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-04-28",
+      "adjusted_date": "2026-04-28",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "April 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-05-05",
+      "adjusted_date": "2026-05-05",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "May 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-05-12",
+      "adjusted_date": "2026-05-12",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "May 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-05-19",
+      "adjusted_date": "2026-05-19",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "May 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-05-26",
+      "adjusted_date": "2026-05-26",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "May 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-06-02",
+      "adjusted_date": "2026-06-02",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "June 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-06-09",
+      "adjusted_date": "2026-06-09",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "June 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-06-16",
+      "adjusted_date": "2026-06-16",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "June 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 5,
+      "original_date": "2026-06-30",
+      "adjusted_date": "2026-06-30",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "June 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-07-07",
+      "adjusted_date": "2026-07-07",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "July 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-07-14",
+      "adjusted_date": "2026-07-14",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "July 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-07-21",
+      "adjusted_date": "2026-07-21",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "July 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-07-28",
+      "adjusted_date": "2026-07-28",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "July 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-08-04",
+      "adjusted_date": "2026-08-04",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "August 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-08-11",
+      "adjusted_date": "2026-08-11",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "August 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-08-18",
+      "adjusted_date": "2026-08-18",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "August 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-08-25",
+      "adjusted_date": "2026-08-25",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "August 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-09-01",
+      "adjusted_date": "2026-09-01",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "September 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-09-08",
+      "adjusted_date": "2026-09-08",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "September 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-09-15",
+      "adjusted_date": "2026-09-15",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "September 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 5,
+      "original_date": "2026-09-29",
+      "adjusted_date": "2026-09-29",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "September 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-10-06",
+      "adjusted_date": "2026-10-06",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "October 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-10-13",
+      "adjusted_date": "2026-10-13",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "October 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-10-20",
+      "adjusted_date": "2026-10-19",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "October 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-10-27",
+      "adjusted_date": "2026-10-27",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "October 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-11-03",
+      "adjusted_date": "2026-11-03",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "November 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-11-10",
+      "adjusted_date": "2026-11-09",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "November 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-11-17",
+      "adjusted_date": "2026-11-17",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "November 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 4,
+      "original_date": "2026-11-24",
+      "adjusted_date": "2026-11-23",
+      "is_adjusted": true,
+      "day_of_week": "Monday",
+      "month": "November 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 1,
+      "original_date": "2026-12-01",
+      "adjusted_date": "2026-12-01",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "December 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 2,
+      "original_date": "2026-12-08",
+      "adjusted_date": "2026-12-08",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "December 2026"
+    },
+    {
+      "expiry_type": "Weekly",
+      "week_number": 3,
+      "original_date": "2026-12-15",
+      "adjusted_date": "2026-12-15",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "December 2026"
+    },
+    {
+      "expiry_type": "Monthly",
+      "week_number": 5,
+      "original_date": "2026-12-29",
+      "adjusted_date": "2026-12-29",
+      "is_adjusted": false,
+      "day_of_week": "Tuesday",
+      "month": "December 2026"
+    }
+  ]
+}

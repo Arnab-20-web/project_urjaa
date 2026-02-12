@@ -1,0 +1,105 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #000000;
+  color: #ffffff;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #1c1c1e;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #38383a;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #48484a;
+}
+
+select option {
+  background-color: #1c1c1e;
+  color: #ffffff;
+}
+
+/* Allotment resizable panel sash styling */
+.sash-container .sash {
+  background: transparent !important;
+  transition: background 0.15s ease;
+}
+.sash-container .sash:hover,
+.sash-container .sash.active {
+  background: rgba(99, 102, 241, 0.5) !important;
+}
+.sash-container .sash::before {
+  content: '';
+  position: absolute;
+  background: rgba(255, 255, 255, 0.06);
+}
+.sash-container .sash.vertical::before {
+  width: 1px;
+  height: 100%;
+  left: 50%;
+  top: 0;
+}
+.sash-container .sash.horizontal::before {
+  height: 1px;
+  width: 100%;
+  top: 50%;
+  left: 0;
+}
+
+/* Crisp rendering for Highcharts plot lines */
+.crisp-plotline,
+.crisp-plotline line,
+.crisp-plotline path {
+  shape-rendering: crispEdges !important;
+  -webkit-transform: translateZ(0);
+  transform: translateZ(0);
+  will-change: transform;
+}
+
+.crisp-plotline text {
+  shape-rendering: auto !important;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* React Resizable Panels Styling */
+[data-panel-resize-handle-enabled] {
+  transition: background 0.2s ease, opacity 0.2s ease;
+}
+
+[data-panel-resize-handle-enabled]:hover {
+  background: rgba(59, 130, 246, 0.3) !important;
+}
+
+[data-panel-resize-handle-enabled]:active {
+  background: rgba(59, 130, 246, 0.5) !important;
+}
+
+[data-panel] {
+  overflow: hidden;
+}
+
+[data-panel-group] {
+  height: 100%;
+  width: 100%;
+}

@@ -1,0 +1,367 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/joho/godotenv"
+	"github.com/xuri/excelize/v2"
+)
+
+// Test script to verify Dhan API option chain endpoint
+// Usage: go run test_dhan_api.go
+
+type DhanOptionChainRequest struct {
+	UnderlyingScrip int    `json:"UnderlyingScrip"`
+	UnderlyingSeg   string `json:"UnderlyingSeg"`
+	Expiry          string `json:"Expiry"`
+}
+
+func main() {
+	// Load .env file
+	fmt.Println("📁 Loading .env file...")
+	err := godotenv.Load()
+	if err != nil {
+		fmt.Println("⚠️  Warning: Error loading .env file:", err)
+		fmt.Println("💡 Trying to use environment variables directly...")
+	} else {
+		fmt.Println("✅ .env file loaded successfully")
+	}
+	fmt.Println()
+
+	// Get credentials from environment
+	accessToken := os.Getenv("DHAN_ACCESS_TOKEN")
+	clientID := os.Getenv("DHAN_CLIENT_ID")
+
+	if accessToken == "" || clientID == "" {
+		fmt.Println("❌ Error: DHAN_ACCESS_TOKEN and DHAN_CLIENT_ID must be set")
+		fmt.Println("💡 Please check your .env file or export them:")
+		fmt.Println("   export DHAN_ACCESS_TOKEN='your_token'")
+		fmt.Println("   export DHAN_CLIENT_ID='your_client_id'")
+		os.Exit(1)
+	}
+
+	// Get test parameters from .env
+	underlyingScrip := 467013  // Default
+	underlyingSeg := "MCX_COMM" // Default
+	expiry := "2026-02-17"      // Default
+
+	// Try to read from environment
+	if scripStr := os.Getenv("DHAN_UNDERLYING_SCRIP"); scripStr != "" {
+		if parsed, err := strconv.Atoi(scripStr); err == nil {
+			underlyingScrip = parsed
+		}
+	}
+	if seg := os.Getenv("DHAN_UNDERLYING_SEG"); seg != "" {
+		underlyingSeg = seg
+	}
+	if exp := os.Getenv("DHAN_EXPIRY_DATES"); exp != "" {
+		// Take the first expiry if comma-separated
+		if len(exp) > 0 {
+			expiry = exp
+			// Handle comma-separated values
+			for idx := 0; idx < len(exp); idx++ {
+				if exp[idx] == ',' {
+					expiry = exp[:idx]
+					break
+				}
+			}
+		}
+	}
+
+	fmt.Println("🧪 Testing Dhan API Option Chain Endpoint")
+	fmt.Println("==========================================")
+	fmt.Printf("📊 Underlying Scrip: %d\n", underlyingScrip)
+	fmt.Printf("📊 Underlying Seg: %s\n", underlyingSeg)
+	fmt.Printf("📅 Expiry: %s\n", expiry)
+	fmt.Println()
+
+	// Ask user if they want to test multiple times
+	fmt.Println("💡 This will make 3 API calls with 5-second intervals")
+	fmt.Print("   Press Enter to start...")
+	fmt.Scanln()
+	fmt.Println()
+
+	// Make 3 API calls with 5-second intervals
+	url := "https://api.dhan.co/v2/optionchain"
+	client := &http.Client{}
+
+	// Create Excel file
+	excelFile := excelize.NewFile()
+	defer func() {
+		if err := excelFile.Close(); err != nil {
+			fmt.Printf("❌ Failed to close Excel file: %v\n", err)
+		}
+	}()
+
+	// Store data from all 3 calls for comparison
+	type CallData struct {
+		Timestamp string
+		Data      map[string]interface{}
+	}
+	var allCalls []CallData
+
+	for callNumber := 1; callNumber <= 3; callNumber++ {
+		fmt.Printf("\n")
+		fmt.Printf("═══════════════════════════════════════════════════════════════\n")
+		timestamp := time.Now().Format("15:04:05")
+		fmt.Printf("🔄 API Call #%d at %s\n", callNumber, timestamp)
+		fmt.Printf("═══════════════════════════════════════════════════════════════\n\n")
+
+		// Create request body
+		requestBody := DhanOptionChainRequest{
+			UnderlyingScrip: underlyingScrip,
+			UnderlyingSeg:   underlyingSeg,
+			Expiry:          expiry,
+		}
+
+		jsonData, err := json.Marshal(requestBody)
+		if err != nil {
+			fmt.Printf("❌ Failed to marshal request: %v\n", err)
+			continue
+		}
+
+		// Create HTTP request
+		req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+		if err != nil {
+			fmt.Printf("❌ Failed to create request: %v\n", err)
+			continue
+		}
+
+		// Set headers
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("access-token", accessToken)
+		req.Header.Set("client-id", clientID)
+
+		// Send request
+		resp, err := client.Do(req)
+		if err != nil {
+			fmt.Printf("❌ Failed to fetch data: %v\n", err)
+			continue
+		}
+
+		// Read response
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			fmt.Printf("❌ Failed to read response: %v\n", err)
+			continue
+		}
+
+		fmt.Printf("📥 Response Status: %s\n", resp.Status)
+		fmt.Printf("📦 Response Size: %d bytes\n", len(body))
+
+		// Check if response is successful
+		if resp.StatusCode != http.StatusOK {
+			fmt.Printf("❌ API returned error status: %d\n", resp.StatusCode)
+			fmt.Println("📄 Response body:")
+			fmt.Println(string(body))
+			continue
+		}
+
+		// Parse response
+		var apiResponse map[string]interface{}
+		err = json.Unmarshal(body, &apiResponse)
+		if err != nil {
+			fmt.Printf("❌ Failed to parse JSON: %v\n", err)
+			continue
+		}
+
+		// Store this call's data
+		allCalls = append(allCalls, CallData{
+			Timestamp: timestamp,
+			Data:      apiResponse,
+		})
+
+		fmt.Println("✅ Data captured successfully")
+
+		// Wait 5 seconds before next call (except for last iteration)
+		if callNumber < 3 {
+			fmt.Println("\n⏳ Waiting 5 seconds before next call...")
+			time.Sleep(5 * time.Second)
+		}
+	}
+
+	fmt.Println("\n\n")
+	fmt.Println("═══════════════════════════════════════════════════════════════")
+	fmt.Println("📊 GENERATING EXCEL FILE")
+	fmt.Println("═══════════════════════════════════════════════════════════════\n")
+
+	if len(allCalls) == 0 {
+		fmt.Println("❌ No data to export")
+		return
+	}
+
+	// Collect all unique strikes across all calls
+	allStrikes := make(map[string]bool)
+	for _, call := range allCalls {
+		if data, ok := call.Data["data"].(map[string]interface{}); ok {
+			if oc, ok := data["oc"].(map[string]interface{}); ok {
+				for strike := range oc {
+					allStrikes[strike] = true
+				}
+			}
+		}
+	}
+
+	// Convert to sorted slice
+	strikes := make([]string, 0, len(allStrikes))
+	for strike := range allStrikes {
+		strikes = append(strikes, strike)
+	}
+	sort.Slice(strikes, func(i, j int) bool {
+		vi, _ := strconv.ParseFloat(strikes[i], 64)
+		vj, _ := strconv.ParseFloat(strikes[j], 64)
+		return vi < vj
+	})
+
+	fmt.Printf("📊 Total unique strikes found: %d\n", len(strikes))
+
+	// Create sheet for each call
+	for callIdx, call := range allCalls {
+		// Replace colons in timestamp with underscores for valid sheet name
+		safeTimestamp := fmt.Sprintf("%s", call.Timestamp)
+		safeTimestamp = fmt.Sprintf("%s_%s_%s", safeTimestamp[0:2], safeTimestamp[3:5], safeTimestamp[6:8])
+		sheetName := fmt.Sprintf("Call_%d_%s", callIdx+1, safeTimestamp)
+
+		// Create new sheet (first sheet already exists as "Sheet1")
+		if callIdx == 0 {
+			excelFile.SetSheetName("Sheet1", sheetName)
+		} else {
+			_, err := excelFile.NewSheet(sheetName)
+			if err != nil {
+				fmt.Printf("❌ Failed to create sheet: %v\n", err)
+				continue
+			}
+		}
+
+		// Set header style
+		headerStyle, _ := excelFile.NewStyle(&excelize.Style{
+			Font: &excelize.Font{Bold: true, Size: 12},
+			Fill: excelize.Fill{Type: "pattern", Color: []string{"#4472C4"}, Pattern: 1},
+			Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		})
+
+		// Write metadata
+		excelFile.SetCellValue(sheetName, "A1", "Test Parameters")
+		excelFile.MergeCell(sheetName, "A1", "B1")
+		excelFile.SetCellStyle(sheetName, "A1", "B1", headerStyle)
+
+		excelFile.SetCellValue(sheetName, "A2", "Timestamp")
+		excelFile.SetCellValue(sheetName, "B2", call.Timestamp)
+		excelFile.SetCellValue(sheetName, "A3", "Underlying Scrip")
+		excelFile.SetCellValue(sheetName, "B3", underlyingScrip)
+		excelFile.SetCellValue(sheetName, "A4", "Underlying Segment")
+		excelFile.SetCellValue(sheetName, "B4", underlyingSeg)
+		excelFile.SetCellValue(sheetName, "A5", "Expiry")
+		excelFile.SetCellValue(sheetName, "B5", expiry)
+
+		// Get underlying price
+		var underlyingLTP float64
+		if data, ok := call.Data["data"].(map[string]interface{}); ok {
+			if lastPrice, ok := data["last_price"].(float64); ok {
+				underlyingLTP = lastPrice
+			}
+		}
+		excelFile.SetCellValue(sheetName, "A6", "Underlying LTP")
+		excelFile.SetCellValue(sheetName, "B6", underlyingLTP)
+
+		// Create table header (row 8)
+		row := 8
+		headers := []string{"Strike", "CE LTP", "CE OI", "CE Volume", "CE IV", "PE LTP", "PE OI", "PE Volume", "PE IV"}
+		for colIdx, header := range headers {
+			cell, _ := excelize.CoordinatesToCellName(colIdx+1, row)
+			excelFile.SetCellValue(sheetName, cell, header)
+			excelFile.SetCellStyle(sheetName, cell, cell, headerStyle)
+		}
+
+		// Write data for all strikes
+		if data, ok := call.Data["data"].(map[string]interface{}); ok {
+			if oc, ok := data["oc"].(map[string]interface{}); ok {
+				row = 9
+				for _, strike := range strikes {
+					if strikeData, exists := oc[strike]; exists {
+						strikeMap := strikeData.(map[string]interface{})
+
+						// Write strike price
+						cell, _ := excelize.CoordinatesToCellName(1, row)
+						excelFile.SetCellValue(sheetName, cell, strike)
+
+						// Write CE data
+						if ce, ok := strikeMap["ce"].(map[string]interface{}); ok {
+							if val, ok := ce["last_price"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(2, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := ce["oi"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(3, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := ce["volume"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(4, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := ce["implied_volatility"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(5, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+						}
+
+						// Write PE data
+						if pe, ok := strikeMap["pe"].(map[string]interface{}); ok {
+							if val, ok := pe["last_price"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(6, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := pe["oi"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(7, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := pe["volume"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(8, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+							if val, ok := pe["implied_volatility"].(float64); ok {
+								cell, _ = excelize.CoordinatesToCellName(9, row)
+								excelFile.SetCellValue(sheetName, cell, val)
+							}
+						}
+
+						row++
+					}
+				}
+			}
+		}
+
+		// Auto-fit columns
+		excelFile.SetColWidth(sheetName, "A", "A", 10)
+		excelFile.SetColWidth(sheetName, "B", "I", 12)
+
+		fmt.Printf("✅ Sheet created: %s with %d strikes\n", sheetName, len(strikes))
+	}
+
+	// Save the Excel file
+	filename := fmt.Sprintf("dhan_api_comparison_%s.xlsx", time.Now().Format("20060102_150405"))
+	if err := excelFile.SaveAs(filename); err != nil {
+		fmt.Printf("❌ Failed to save Excel file: %v\n", err)
+		return
+	}
+
+	fmt.Println("\n═══════════════════════════════════════════════════════════════")
+	fmt.Printf("✅ Excel file saved: %s\n", filename)
+	fmt.Println("═══════════════════════════════════════════════════════════════\n")
+	fmt.Println("📊 The Excel file contains:")
+	fmt.Printf("   - %d sheets (one for each API call)\n", len(allCalls))
+	fmt.Printf("   - %d strike prices\n", len(strikes))
+	fmt.Println("   - Complete option chain data (CE & PE)")
+	fmt.Println("   - LTP, OI, Volume, and IV for each strike")
+	fmt.Println("\n💡 Compare the data across sheets to check if values changed")
+}
