@@ -3013,6 +3013,139 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
               </div>
             </div>
 
+            {/* ── 5-level Order Book with depth bars ── */}
+            {(() => {
+              const md = marketData.get(orderDialogData.instrumentKey);
+              const quotes = md?.bidAskQuote ?? [];
+              const divider = theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)';
+
+              // compute max qty across all 5 levels for bar scaling
+              const maxQty = Math.max(
+                1,
+                ...quotes.slice(0, 5).flatMap(q => [
+                  parseFloat(q?.bidQ ?? '0') || 0,
+                  parseFloat(q?.askQ ?? '0') || 0,
+                ])
+              );
+
+              return (
+                <div style={{ borderBottom: `1px solid ${divider}` }}>
+                  {/* Column headers */}
+                  <div style={{
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 80px 8px 80px 1fr',
+                    padding: '5px 12px 4px',
+                    borderBottom: `1px solid ${divider}`,
+                    background: theme === 'dark' ? 'rgba(255,255,255,0.02)' : 'rgba(0,0,0,0.02)',
+                  }}>
+                    <span style={{ fontSize: '10px', fontWeight: '700', color: '#10b981', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Qty</span>
+                    <span style={{ fontSize: '10px', fontWeight: '700', color: '#10b981', textTransform: 'uppercase', letterSpacing: '0.4px', textAlign: 'right' }}>Bid</span>
+                    <span />
+                    <span style={{ fontSize: '10px', fontWeight: '700', color: '#ef4444', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Ask</span>
+                    <span style={{ fontSize: '10px', fontWeight: '700', color: '#ef4444', textTransform: 'uppercase', letterSpacing: '0.4px', textAlign: 'right' }}>Qty</span>
+                  </div>
+
+                  {/* 5 depth rows */}
+                  {Array.from({ length: 5 }).map((_, i) => {
+                    const q = quotes[i];
+                    const bidP = q?.bidP ?? 0;
+                    const bidQRaw = parseFloat(q?.bidQ ?? '0') || 0;
+                    const askP = q?.askP ?? 0;
+                    const askQRaw = parseFloat(q?.askQ ?? '0') || 0;
+                    const isTop = i === 0;
+
+                    const bidBarPct = bidP > 0 ? Math.min(100, (bidQRaw / maxQty) * 100) : 0;
+                    const askBarPct = askP > 0 ? Math.min(100, (askQRaw / maxQty) * 100) : 0;
+
+                    const emptyColor = theme === 'dark' ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.2)';
+
+                    return (
+                      <div key={i} style={{
+                        display: 'grid',
+                        gridTemplateColumns: '1fr 80px 8px 80px 1fr',
+                        borderBottom: i < 4 ? `1px solid ${divider}` : 'none',
+                        alignItems: 'stretch',
+                        height: '28px',
+                      }}>
+
+                        {/* ── Bid qty cell with bar growing from right ── */}
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center', overflow: 'hidden' }}>
+                          {/* depth bar */}
+                          <div style={{
+                            position: 'absolute', top: 0, right: 0,
+                            height: '100%',
+                            width: `${bidBarPct}%`,
+                            background: isTop ? 'rgba(16,185,129,0.22)' : 'rgba(16,185,129,0.10)',
+                            transition: 'width 0.2s ease',
+                          }} />
+                          <span style={{
+                            position: 'relative', zIndex: 1,
+                            fontSize: '12px', fontWeight: isTop ? '600' : '400',
+                            color: bidP > 0 ? subtleTextColor : emptyColor,
+                            fontVariantNumeric: 'tabular-nums',
+                            paddingLeft: '12px',
+                          }}>
+                            {bidP > 0 ? (q?.bidQ ?? '—') : '—'}
+                          </span>
+                        </div>
+
+                        {/* Bid price */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', paddingRight: '4px' }}>
+                          <span style={{
+                            fontSize: isTop ? '13px' : '12px',
+                            fontWeight: isTop ? '700' : '500',
+                            color: bidP > 0 ? '#10b981' : emptyColor,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}>
+                            {bidP > 0 ? bidP.toFixed(2) : '—'}
+                          </span>
+                        </div>
+
+                        {/* Centre divider */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <div style={{ width: '1px', height: '60%', background: divider }} />
+                        </div>
+
+                        {/* Ask price */}
+                        <div style={{ display: 'flex', alignItems: 'center', paddingLeft: '4px' }}>
+                          <span style={{
+                            fontSize: isTop ? '13px' : '12px',
+                            fontWeight: isTop ? '700' : '500',
+                            color: askP > 0 ? '#ef4444' : emptyColor,
+                            fontVariantNumeric: 'tabular-nums',
+                          }}>
+                            {askP > 0 ? askP.toFixed(2) : '—'}
+                          </span>
+                        </div>
+
+                        {/* ── Ask qty cell with bar growing from left ── */}
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'flex-end', overflow: 'hidden' }}>
+                          {/* depth bar */}
+                          <div style={{
+                            position: 'absolute', top: 0, left: 0,
+                            height: '100%',
+                            width: `${askBarPct}%`,
+                            background: isTop ? 'rgba(239,68,68,0.22)' : 'rgba(239,68,68,0.10)',
+                            transition: 'width 0.2s ease',
+                          }} />
+                          <span style={{
+                            position: 'relative', zIndex: 1,
+                            fontSize: '12px', fontWeight: isTop ? '600' : '400',
+                            color: askP > 0 ? subtleTextColor : emptyColor,
+                            fontVariantNumeric: 'tabular-nums',
+                            paddingRight: '12px',
+                          }}>
+                            {askP > 0 ? (q?.askQ ?? '—') : '—'}
+                          </span>
+                        </div>
+
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
+
             {/* ── Qty / Lots control ── */}
             <div style={{ padding: '12px 16px', borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}` }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
