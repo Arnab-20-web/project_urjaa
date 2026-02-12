@@ -21,6 +21,7 @@ interface Position {
 interface MTMChartProps {
   positions: Position[];
   theme?: 'light' | 'dark';
+  strategyName?: string;
 }
 
 // Helper: fetch candles for one instrument key (2 batches - current + previous day)
@@ -132,10 +133,14 @@ const INSTRUMENT_SPOT_KEY_MAP: Record<string, string> = {
 // Colors for spot index lines (one per instrument name)
 const SPOT_COLORS = ['#facc15', '#fb923c', '#a3e635', '#f0abfc', '#67e8f9'];
 
-export default function MTMChart({ positions, theme = 'dark', embedded = false }: MTMChartProps & { embedded?: boolean }) {
+export default function MTMChart({ positions, theme = 'dark', embedded = false, strategyName }: MTMChartProps & { embedded?: boolean }) {
   const chartRef = useRef<ChartModalRef>(null);
+  const strategyNameRef = useRef(strategyName);
+  strategyNameRef.current = strategyName;
   const [isLoading, setIsLoading] = useState(false);
   const [chartMode, setChartMode] = useState<'live' | 'history'>('live'); // Default to Live mode
+  const [dynamicSeriesLabels, setDynamicSeriesLabels] = useState<string[]>([]);
+  const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
 
   // prevTimestamp per instrument key for infinite scroll
   const [prevTimestamps, setPrevTimestamps] = useState<Map<string, number>>(new Map());
@@ -212,7 +217,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
           const color = INSTRUMENT_COLORS[index % INSTRUMENT_COLORS.length];
           dynamicSeries.push({
             data: mtmData,
-            label: `${instrumentName} MTM (${instrumentPositions.length} pos)`,
+            label: strategyNameRef.current ? `${strategyNameRef.current} — ${instrumentName} MTM` : `${instrumentName} MTM (${instrumentPositions.length} pos)`,
             color,
             priceScaleId: 'right',
             lineWidth: 3,
@@ -226,7 +231,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
         if (totalMTMData.length > 0) {
           dynamicSeries.push({
             data: totalMTMData,
-            label: `Total MTM (${positions.length} positions)`,
+            label: strategyNameRef.current ? `${strategyNameRef.current} — Total MTM` : `Total MTM (${positions.length} positions)`,
             color: '#f59e0b',
             priceScaleId: 'right',
             lineWidth: 4,
@@ -234,7 +239,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
         }
       }
 
-      // 3. Spot index chart per instrument (on left price scale so it doesn't interfere with MTM)
+      // 3. Spot index chart — each spot gets its own overlay scale ID so they auto-scale independently
       spotKeyEntries.forEach(({ instrumentName, spotKey }, index) => {
         const candles = candlesMap.get(spotKey);
         if (candles && candles.length > 0) {
@@ -243,7 +248,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
             data: candlesToLineData(candles),
             label: `__spot__${spotKey}__${instrumentName}`,
             color,
-            priceScaleId: 'left',
+            priceScaleId: `spot_${index}` as any,
             lineWidth: 2,
           });
         }
@@ -366,7 +371,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
           const color = INSTRUMENT_COLORS[index % INSTRUMENT_COLORS.length];
           dynamicSeries.push({
             data: mtmData,
-            label: `${instrumentName} MTM (${instrumentPositions.length} pos)`,
+            label: strategyNameRef.current ? `${strategyNameRef.current} — ${instrumentName} MTM` : `${instrumentName} MTM (${instrumentPositions.length} pos)`,
             color,
             priceScaleId: 'right',
             lineWidth: 3,
@@ -380,7 +385,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
         if (totalMTMData.length > 0) {
           dynamicSeries.push({
             data: totalMTMData,
-            label: `Total MTM (${positions.length} positions)`,
+            label: strategyNameRef.current ? `${strategyNameRef.current} — Total MTM` : `Total MTM (${positions.length} positions)`,
             color: '#f59e0b',
             priceScaleId: 'right',
             lineWidth: 4,
@@ -397,7 +402,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
             data: candlesToLineData(candles),
             label: `__spot__${spotKey}__${instrumentName}`,
             color,
-            priceScaleId: 'left',
+            priceScaleId: `spot_${index}` as any,
             lineWidth: 2,
           });
         }
@@ -552,6 +557,40 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
             >
               {isLoading ? 'Loading...' : `MTM Chart (${chartMode === 'live' ? 'Live' : 'History'})`}
             </button>
+
+            {/* Dynamic series toggles — shown after chart is loaded */}
+            {dynamicSeriesLabels.length > 0 && dynamicSeriesLabels.map(label => {
+              const isHidden = hiddenSeries.has(label);
+              // Pick a color per label
+              const isTotalMTM = label.includes('Total MTM');
+              const dotColor = isTotalMTM ? '#f59e0b' : INSTRUMENT_COLORS[dynamicSeriesLabels.indexOf(label) % INSTRUMENT_COLORS.length];
+              return (
+                <button
+                  key={label}
+                  onClick={() => {
+                    const next = new Set(hiddenSeries);
+                    if (isHidden) { next.delete(label); } else { next.add(label); }
+                    setHiddenSeries(next);
+                    chartRef.current?.toggleDynamicSeries(label, isHidden);
+                  }}
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: '5px',
+                    padding: '4px 10px',
+                    background: isHidden ? 'rgba(255,255,255,0.04)' : `${dotColor}22`,
+                    border: `1px solid ${isHidden ? 'rgba(255,255,255,0.1)' : dotColor + '66'}`,
+                    borderRadius: '5px',
+                    color: isHidden ? subtleTextColor : '#e2e8f0',
+                    fontSize: '12px', fontWeight: '600',
+                    cursor: 'pointer', whiteSpace: 'nowrap',
+                    opacity: isHidden ? 0.5 : 1,
+                    transition: 'all 0.15s',
+                  }}
+                >
+                  <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: isHidden ? subtleTextColor : dotColor, flexShrink: 0, display: 'inline-block' }} />
+                  {label}
+                </button>
+              );
+            })}
           </>
         )}
       </div>
@@ -561,7 +600,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false }
         minHeight: 0,
         width: '100%',
       }}>
-        <ChartModal ref={chartRef} onLoadMore={handleLoadMoreCandles} embedded={embedded} />
+        <ChartModal ref={chartRef} onLoadMore={handleLoadMoreCandles} embedded={embedded} onDynamicSeriesUpdate={labels => { setDynamicSeriesLabels(labels); setHiddenSeries(new Set()); }} />
       </div>
     </div>
   );

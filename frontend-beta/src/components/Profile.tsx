@@ -335,12 +335,18 @@ export default function Profile({ theme }: ProfileProps) {
   // Compute key GEX levels
   const computeKeyLevels = () => {
     if (gexData.length === 0) return { ceMaxGex: 0, peMaxGex: 0, flipZone: 0 };
-    let ceMaxGex = 0, ceMaxGexStrike = 0;
-    let peMaxGex = 0, peMaxGexStrike = 0;
+    // CE Max GEX: strike where net GEX (call + put) is most positive
+    // PE Max GEX: strike where net GEX (call + put) is most negative
+    let ceMaxNet = -Infinity, ceMaxGexStrike = 0;
+    let peMaxNet = Infinity, peMaxGexStrike = 0;
     for (const d of gexData) {
-      if (d.call_gamma_exp > ceMaxGex) { ceMaxGex = d.call_gamma_exp; ceMaxGexStrike = d.strike_price; }
-      if (Math.abs(d.put_gamma_exp) > Math.abs(peMaxGex)) { peMaxGex = d.put_gamma_exp; peMaxGexStrike = d.strike_price; }
+      const net = d.call_gamma_exp + d.put_gamma_exp;
+      if (net > ceMaxNet) { ceMaxNet = net; ceMaxGexStrike = d.strike_price; }
+      if (net < peMaxNet) { peMaxNet = net; peMaxGexStrike = d.strike_price; }
     }
+    // Only show if the net values are meaningfully positive/negative
+    if (ceMaxNet <= 0) ceMaxGexStrike = 0;
+    if (peMaxNet >= 0) peMaxGexStrike = 0;
     let flipZone = 0;
     for (let i = 0; i < gexData.length - 1; i++) {
       const netCurr = gexData[i].call_gamma_exp + gexData[i].put_gamma_exp;
@@ -941,9 +947,9 @@ export default function Profile({ theme }: ProfileProps) {
         spacing: [10, 5, 20, 10],
         styledMode: false,
         animation: false, // Disable animation for crisper rendering
-        zooming: { type: 'xy' },
-        panning: { enabled: true, type: 'xy' },
-        panKey: 'shift',
+        zooming: { type: undefined }, // Disable drag-to-zoom so mouse drag pans instead
+        panning: { enabled: true, type: 'x' },
+        panKey: undefined,
         events: {
           redraw: function () {
             // Redraw profile bars when chart redraws (zoom, pan, resize)

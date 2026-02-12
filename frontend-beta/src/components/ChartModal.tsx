@@ -37,15 +37,17 @@ export interface ChartModalRef {
   prependData: (callData: LineData[], putData: LineData[], callMTMData?: LineData[], putMTMData?: LineData[]) => void; // For prepending historical data
   updateDynamicSeries: (seriesData: DynamicSeriesData[], strike?: number, expiry?: string, positions?: PositionMetadata[]) => void; // For MTM with multiple positions
   prependDynamicSeries: (seriesData: DynamicSeriesData[]) => void;
+  toggleDynamicSeries: (label: string, visible: boolean) => void;
 }
 
 interface ChartModalProps {
   onClose?: () => void;
   onLoadMore?: () => Promise<void>; // Callback to load more historical data
   embedded?: boolean; // Render inline instead of as a modal
+  onDynamicSeriesUpdate?: (labels: string[]) => void; // Reports visible MTM series labels to parent
 }
 
-const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoadMore, embedded = false }, ref) => {
+const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoadMore, embedded = false, onDynamicSeriesUpdate }, ref) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<any>(null);
   const callSeriesRef = useRef<any>(null);
@@ -66,6 +68,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
   const [expiry, setExpiry] = useState<string>('');
   const [daySeparators, setDaySeparators] = useState<number[]>([]);
   const [isSpreadChart, setIsSpreadChart] = useState(false); // Track if showing spread chart
+  const [isMTMChart, setIsMTMChart] = useState(false); // True when showing MTM dynamic series (hides straddle controls)
   const [visibleSeries, setVisibleSeries] = useState({
     call: true,
     put: true,
@@ -97,6 +100,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       // Determine if this is a spread chart or straddle chart
       const isSpread = seriesLabels !== undefined;
       setIsSpreadChart(isSpread);
+      setIsMTMChart(false);
 
       // Update series labels and colors if provided (for spread charts)
       if (seriesLabels) {
@@ -339,11 +343,13 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
           const lastDunder = withoutPrefix.lastIndexOf('__');
           const spotKey = lastDunder >= 0 ? withoutPrefix.slice(0, lastDunder) : withoutPrefix;
           const instrumentName = lastDunder >= 0 ? withoutPrefix.slice(lastDunder + 2) : withoutPrefix;
+          // Each spot gets its own overlay scale so they auto-scale independently
+          const spotScaleId = seriesInfo.priceScaleId || 'left';
           const spotSeries = chartRef.current.addSeries(LineSeries, {
             color: seriesInfo.color,
             lineWidth: seriesInfo.lineWidth || 2,
             title: `${instrumentName} Spot`,
-            priceScaleId: 'left',
+            priceScaleId: spotScaleId,
             priceFormat: { type: 'price', precision: 2, minMove: 0.05 },
             lastValueVisible: true,
             priceLineVisible: false,
@@ -368,6 +374,8 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
           baseLineColor: '#ffffff',
           baseLineWidth: 1,
           baseLineStyle: 1, // 1 = dotted
+          lastValueVisible: true,
+          priceLineVisible: false,
         });
 
         newSeries.setData(seriesInfo.data);
@@ -408,10 +416,41 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       });
 
       if (chartRef.current) {
-        // Spot (left scale) occupies top 50%, MTM (right scale) occupies bottom 50%
-        // so the two lines don't visually overlap
-        chartRef.current.priceScale('left').applyOptions({ scaleMargins: { top: 0.1, bottom: 0.4 } });
-        chartRef.current.priceScale('right').applyOptions({ scaleMargins: { top: 0.5, bottom: 0.05 } });
+        const spotScaleIds = [...new Set(
+          seriesData
+            .filter(s => s.label.startsWith('__spot__'))
+            .map(s => s.priceScaleId as string)
+        )];
+        const hasMTM = seriesData.some(s => !s.label.startsWith('__spot__') && !s.label.startsWith('__ltp__'));
+        const hasSpot = spotScaleIds.length > 0;
+
+        if (hasSpot && hasMTM) {
+          // MTM on right (bottom half), spot overlay scales in top half
+          chartRef.current.priceScale('right').applyOptions({ scaleMargins: { top: 0.5, bottom: 0.05 }, visible: true, autoScale: true });
+          const spotCount = spotScaleIds.length;
+          const bandSize = 0.45 / spotCount;
+          spotScaleIds.forEach((scaleId, i) => {
+            const top = 0.02 + i * bandSize;
+            const bottom = 0.5 + (spotCount - 1 - i) * bandSize;
+            chartRef.current!.priceScale(scaleId).applyOptions({ scaleMargins: { top, bottom }, autoScale: true });
+          });
+          chartRef.current.priceScale('left').applyOptions({ visible: false });
+        } else if (hasSpot) {
+          const spotCount = spotScaleIds.length;
+          const bandSize = 0.9 / spotCount;
+          spotScaleIds.forEach((scaleId, i) => {
+            const top = 0.05 + i * bandSize;
+            const bottom = 0.05 + (spotCount - 1 - i) * bandSize;
+            chartRef.current!.priceScale(scaleId).applyOptions({ scaleMargins: { top, bottom }, autoScale: true });
+          });
+          chartRef.current.priceScale('right').applyOptions({ visible: false });
+          chartRef.current.priceScale('left').applyOptions({ visible: false });
+        } else {
+          // MTM only — full height on right
+          chartRef.current.priceScale('right').applyOptions({ scaleMargins: { top: 0.05, bottom: 0.05 }, visible: true, autoScale: true });
+          chartRef.current.priceScale('left').applyOptions({ visible: false });
+        }
+
         chartRef.current.timeScale().fitContent();
       }
 
@@ -421,6 +460,22 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       }
       if (exp) {
         setExpiry(exp);
+      }
+
+      setIsMTMChart(true);
+
+      // Report visible MTM series labels (exclude hidden __ltp__ and __spot__ series)
+      if (onDynamicSeriesUpdate) {
+        const visibleLabels = seriesData
+          .map(s => s.label)
+          .filter(l => !l.startsWith('__ltp__') && !l.startsWith('__spot__'));
+        onDynamicSeriesUpdate(visibleLabels);
+      }
+    },
+    toggleDynamicSeries: (label: string, visible: boolean) => {
+      const series = dynamicSeriesRefs.current.get(label);
+      if (series) {
+        series.applyOptions({ visible });
       }
     },
     prependDynamicSeries: (seriesData: DynamicSeriesData[]) => {
@@ -1275,7 +1330,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
         }}
       >
         {/* Chart Title and Controls */}
-        {strikePrice !== null && (
+        {strikePrice !== null && !isMTMChart && (
           <div
             style={{
               position: 'absolute',

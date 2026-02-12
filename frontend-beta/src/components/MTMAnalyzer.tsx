@@ -20,6 +20,8 @@ const getDisplayName = (instrumentKey: string): string => {
   return instrumentKey;
 };
 
+export const INITIAL_STRATEGY_COUNT = 5;
+
 export interface Position {
   id: string;
   instrument: string;
@@ -54,8 +56,11 @@ interface MTMAnalyzerProps {
   onOpenChart?: () => void; // Callback to open chart in parent
   onPositionsChange?: (positions: Position[]) => void; // Callback to sync positions to parent
   onOrderProcessed?: () => void; // Callback when orderData has been processed
-  externalPositions?: Position[]; // Positions to add from outside (e.g. basket execute)
+  // strategyIndex: -1 = active tab, 0+ = specific strategy slot (auto-creates new tab if needed)
+  externalPositions?: { positions: Position[]; strategyIndex: number } | null;
   onExternalPositionsConsumed?: () => void; // Called after externalPositions have been merged
+  onStrategyCountChange?: (count: number) => void; // Reports current number of strategy tabs
+  onStrategyNameChange?: (name: string) => void; // Reports active strategy name
 }
 
 export default function MTMAnalyzer({
@@ -69,6 +74,8 @@ export default function MTMAnalyzer({
   onOrderProcessed,
   externalPositions,
   onExternalPositionsConsumed,
+  onStrategyCountChange,
+  onStrategyNameChange,
 }: MTMAnalyzerProps) {
   // Theme colors
   const bgColor = theme === 'light' ? '#ffffff' : '#1a1a1a';
@@ -79,8 +86,30 @@ export default function MTMAnalyzer({
   const inputBg = theme === 'light' ? '#ffffff' : '#1a1a1a';
   const inputBorder = theme === 'light' ? 'rgba(0, 0, 0, 0.1)' : 'rgba(255, 255, 255, 0.1)';
 
-  // State
-  const [positions, setPositions] = useState<Position[]>([]);
+  // Strategy tab state — dynamic array of position arrays
+  const [strategyPositions, setStrategyPositions] = useState<Position[][]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => [])
+  );
+  const [strategyNames, setStrategyNames] = useState<string[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, (_, i) => `Strategy ${i + 1}`)
+  );
+  const [activeStrategy, setActiveStrategy] = useState<number>(0);
+  const [editingTabIndex, setEditingTabIndex] = useState<number | null>(null);
+  const [editingTabName, setEditingTabName] = useState<string>('');
+
+  // Current strategy's positions (derived)
+  const positions = strategyPositions[activeStrategy] ?? [];
+  // Use useCallback so this function is stable — reads activeStrategyRef.current at call time
+  // to always target the currently active tab, even inside stale useCallback closures.
+  const setPositions = useCallback((updater: Position[] | ((prev: Position[]) => Position[])) => {
+    setStrategyPositions(prev => {
+      const idx = activeStrategyRef.current;
+      const next = [...prev];
+      next[idx] = typeof updater === 'function' ? updater(next[idx] ?? []) : updater;
+      return next;
+    });
+  }, []);
+
   const [showGreeks, setShowGreeks] = useState(false);
   const [showOrderDialog, setShowOrderDialog] = useState(false);
   const [orderDialogData, setOrderDialogData] = useState<typeof orderData>(null);
@@ -96,48 +125,135 @@ export default function MTMAnalyzer({
   const [isResizing, setIsResizing] = useState<string | null>(null);
   const [resizeStart, setResizeStart] = useState({ x: 0, y: 0, width: 0, height: 0 });
 
-  // Global TP / SL
-  // Draft values are what the user is currently typing — only committed on Enter/blur
+  // Global TP / SL — per-tab arrays so all tabs run independently in background
   const [globalTPDraft, setGlobalTPDraft] = useState<string>('');
   const [globalSLDraft, setGlobalSLDraft] = useState<string>('');
-  // Active values are the confirmed numbers used for monitoring
-  const [activeTP, setActiveTP] = useState<number>(0);
-  const [activeSL, setActiveSL] = useState<number>(0);
-  const [tpslTriggered, setTpslTriggered] = useState<'TP' | 'SL' | null>(null);
-  const tpslTriggeredRef = useRef<'TP' | 'SL' | null>(null);
-  const positionsFrozenRef = useRef<boolean>(false); // when true, skip all market data updates
+  // Per-tab TP / SL confirmed values
+  const [tabTP, setTabTP] = useState<number[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => 0)
+  );
+  const [tabSL, setTabSL] = useState<number[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => 0)
+  );
+  // Per-tab triggered state (for in-tab banner on active tab)
+  const [tabTpslTriggered, setTabTpslTriggered] = useState<('TP' | 'SL' | null)[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => null)
+  );
+  // Per-tab frozen flag and triggered guard — stored in refs so LTP effect can read without re-running
+  const tabFrozenRef = useRef<boolean[]>(Array.from({ length: INITIAL_STRATEGY_COUNT }, () => false));
+  const tabTpslTriggeredRef = useRef<('TP' | 'SL' | null)[]>(Array.from({ length: INITIAL_STRATEGY_COUNT }, () => null));
+
+  // Notification queue for background tab alerts
+  const [bgNotifications, setBgNotifications] = useState<{ id: number; tabIdx: number; tabName: string; kind: 'TP' | 'SL'; pnl: number }[]>([]);
+  const bgNotifIdRef = useRef(0);
+
+  // ── Toast notification system ─────────────────────────────────────────────
+  type ToastKind = 'buy' | 'sell' | 'delete' | 'target_set' | 'target_clear' | 'sl_set' | 'sl_clear' | 'info';
+  interface Toast { id: number; kind: ToastKind; title: string; sub: string; exiting: boolean; }
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastIdRef = useRef(0);
+
+  const pushToast = useCallback((kind: ToastKind, title: string, sub: string) => {
+    const id = ++toastIdRef.current;
+    setToasts(prev => [...prev, { id, kind, title, sub, exiting: false }]);
+    // Start exit animation after 2.8 s, remove after 3.2 s
+    setTimeout(() => setToasts(prev => prev.map(t => t.id === id ? { ...t, exiting: true } : t)), 2800);
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 3200);
+  }, []);
+
+  // Convenience accessors for the active tab
+  const activeTP = tabTP[activeStrategy] ?? 0;
+  const activeSL = tabSL[activeStrategy] ?? 0;
+  const tpslTriggered = tabTpslTriggered[activeStrategy] ?? null;
+
+  const setActiveTP = (v: number) => setTabTP(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
+  const setActiveSL = (v: number) => setTabSL(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
+  const setTpslTriggered = (v: 'TP' | 'SL' | null) => setTabTpslTriggered(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
+
+  // Keep a ref to activeStrategy so effects that shouldn't re-run on tab changes
+  // can still read the latest value (avoids stale closure)
+  const activeStrategyRef = useRef<number>(activeStrategy);
+  useEffect(() => { activeStrategyRef.current = activeStrategy; }, [activeStrategy]);
+
+  // Sync TP/SL draft inputs when switching tabs
+  const prevActiveStrategyRef = useRef<number>(activeStrategy);
+  useEffect(() => {
+    if (prevActiveStrategyRef.current !== activeStrategy) {
+      prevActiveStrategyRef.current = activeStrategy;
+      // Reload draft fields from the new tab's stored values (don't reset to blank)
+      setGlobalTPDraft(tabTP[activeStrategy] > 0 ? String(tabTP[activeStrategy]) : '');
+      setGlobalSLDraft(tabSL[activeStrategy] > 0 ? String(tabSL[activeStrategy]) : '');
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStrategy]);
+
+  // Grow per-tab arrays when tabs are added
+  useEffect(() => {
+    const n = strategyNames.length;
+    setTabTP(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(0)]; });
+    setTabSL(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(0)]; });
+    setTabTpslTriggered(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(null)]; });
+    if (tabFrozenRef.current.length < n) tabFrozenRef.current = [...tabFrozenRef.current, ...Array(n - tabFrozenRef.current.length).fill(false)];
+    if (tabTpslTriggeredRef.current.length < n) tabTpslTriggeredRef.current = [...tabTpslTriggeredRef.current, ...Array(n - tabTpslTriggeredRef.current.length).fill(null)];
+  }, [strategyNames.length]);
+
+  // Report strategy count to parent whenever tabs are added/removed
+  useEffect(() => {
+    onStrategyCountChange?.(strategyNames.length);
+  }, [strategyNames.length, onStrategyCountChange]);
 
   // Zustand store for market data
   const { marketData } = useMarketDataStore();
 
-  // Load positions from localStorage on mount
+  // Load strategy positions + names from localStorage on mount
   useEffect(() => {
-    const savedPositions = localStorage.getItem('mtm-analyzer-positions');
-    if (savedPositions) {
+    const savedData = localStorage.getItem('mtm-analyzer-strategy-data');
+    if (savedData) {
       try {
-        const parsedPositions = JSON.parse(savedPositions);
-        if (Array.isArray(parsedPositions) && parsedPositions.length > 0) {
-          setPositions(parsedPositions);
+        const parsed = JSON.parse(savedData);
+        if (parsed.positions && Array.isArray(parsed.positions)) {
+          setStrategyPositions(parsed.positions);
         }
-      } catch (error) {
-        console.error('Failed to parse saved positions:', error);
+        if (parsed.names && Array.isArray(parsed.names)) {
+          setStrategyNames(parsed.names);
+        }
+      } catch {
+        // fallback: try legacy single-strategy format
+        const legacy = localStorage.getItem('mtm-analyzer-positions');
+        if (legacy) {
+          try {
+            const legacyPositions = JSON.parse(legacy);
+            if (Array.isArray(legacyPositions) && legacyPositions.length > 0) {
+              setStrategyPositions(prev => {
+                const next = [...prev];
+                next[0] = legacyPositions;
+                return next;
+              });
+            }
+          } catch { /* ignore */ }
+        }
       }
     }
-  }, []); // Only run on mount
+  }, []);
 
-  // Sync positions to localStorage so the standalone tab can pick them up
+  // Sync all strategy positions to localStorage
   useEffect(() => {
-    if (positions.length > 0) {
-      localStorage.setItem('mtm-analyzer-positions', JSON.stringify(positions));
+    const hasAny = strategyPositions.some(sp => sp.length > 0);
+    if (hasAny) {
+      localStorage.setItem('mtm-analyzer-strategy-data', JSON.stringify({
+        positions: strategyPositions,
+        names: strategyNames,
+      }));
     } else {
-      // Clear localStorage when all positions are deleted
-      localStorage.removeItem('mtm-analyzer-positions');
+      localStorage.removeItem('mtm-analyzer-strategy-data');
     }
-    // Also sync to parent component if callback is provided
     if (onPositionsChange) {
       onPositionsChange(positions);
     }
-  }, [positions, onPositionsChange]);
+    if (onStrategyNameChange) {
+      onStrategyNameChange(strategyNames[activeStrategy] ?? '');
+    }
+  }, [strategyPositions, strategyNames, activeStrategy, onPositionsChange, onStrategyNameChange]);
 
   // Show order dialog when orderData prop changes
   useEffect(() => {
@@ -169,15 +285,51 @@ export default function MTMAnalyzer({
   }, [orderData, isOpen, onOrderProcessed]);
 
   // Append positions pushed in from outside (e.g. basket execute)
-  // Use a ref to track the last consumed array reference and prevent double-append
-  const lastConsumedExternalRef = useRef<Position[] | null>(null);
+  const lastConsumedExternalRef = useRef<typeof externalPositions>(null);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!externalPositions || externalPositions.length === 0) return;
+    if (!externalPositions || externalPositions.positions.length === 0) return;
     if (externalPositions === lastConsumedExternalRef.current) return;
     lastConsumedExternalRef.current = externalPositions;
     onExternalPositionsConsumed?.();
-    setPositions(prev => [...prev, ...externalPositions]);
-  }, [externalPositions]);
+
+    const { positions: incoming, strategyIndex } = externalPositions;
+    // -1 means "current active tab" — use ref to avoid stale closure
+    const targetIdx = strategyIndex === -1 ? activeStrategyRef.current : strategyIndex;
+
+    setStrategyPositions(prev => {
+      const next = [...prev];
+      // Auto-create new tabs if strategyIndex exceeds current count
+      while (next.length <= targetIdx) {
+        next.push([]);
+      }
+      next[targetIdx] = [...(next[targetIdx] ?? []), ...incoming];
+      return next;
+    });
+
+    // Auto-create names if needed
+    setStrategyNames(prev => {
+      if (targetIdx < prev.length) return prev;
+      const next = [...prev];
+      while (next.length <= targetIdx) {
+        next.push(`Strategy ${next.length + 1}`);
+      }
+      return next;
+    });
+
+    // Switch to that strategy tab so the user sees where positions landed
+    if (strategyIndex !== -1) {
+      setActiveStrategy(targetIdx);
+    }
+
+    // Fire a toast for each position added from outside
+    incoming.forEach(pos => {
+      const kind = pos.transactionType === 'BUY' ? 'buy' : 'sell';
+      const title = `${pos.transactionType} Order Added`;
+      const sub = `${pos.instrument} ${pos.strike}${pos.optionType}  ·  ${pos.lotSize} lot${pos.lotSize !== 1 ? 's' : ''}  @  ₹${pos.entryLTP}`;
+      pushToast(kind, title, sub);
+    });
+  }, [externalPositions, pushToast]);
 
   // Define columns for the grid - optimized widths to fit without scrolling
   const columns: GridColumn[] = useMemo(() => [
@@ -213,108 +365,86 @@ export default function MTMAnalyzer({
     { id: 'gamma', title: 'Gamma', width: 75 },
   ], []);
 
-  // Update current LTP and P&L in real-time using exact instrumentKey from WebSocket
-  useEffect(() => {
-    if (positionsFrozenRef.current) return; // TP/SL triggered — keep positions frozen
-    if (positions.length === 0 || marketData.size === 0) return;
-
-    setPositions(prevPositions => {
-      let hasChanges = false;
-
-      const updatedPositions = prevPositions.map((position) => {
-        let currentLTP = position.currentLTP;
-
-        console.log(`MTMAnalyzer - Looking for instrumentKey: ${position.instrumentKey}`);
-        console.log(`MTMAnalyzer - Strike: ${position.strike}, Type: ${position.optionType}, Expiry: ${position.expiry}`);
-
-        // First, try to get data using the exact instrumentKey
-        const exactData = marketData.get(position.instrumentKey);
-
-        if (exactData && exactData.ltp && exactData.ltp > 0) {
-          currentLTP = exactData.ltp;
-          console.log(`MTMAnalyzer - ✅ Found LTP using exact key ${position.instrumentKey}: ${exactData.ltp}`);
-        } else {
-          console.log(`MTMAnalyzer - ❌ Exact key not found. Searching through ${marketData.size} keys...`);
-          // Fallback: search through market data to find matching option contract
-          let foundMatch = false;
-          const strikeStr = position.strike.toString();
-          const optionType = position.optionType; // CE or PE
-          const instrumentName = position.instrument.toUpperCase(); // NIFTY, BANKNIFTY, etc.
-
-          marketData.forEach((data, key) => {
-            // Skip if already found a match
-            if (foundMatch) return;
-
-            // Skip index keys (they don't have strikes)
-            if (key.includes('NSE_INDEX') || key.includes('BSE_INDEX')) return;
-
-            // Match criteria:
-            // 1. Key must contain the strike price
-            // 2. Key must contain the option type (CE or PE)
-            // 3. Key must be for the correct underlying instrument
-
-            const keyUpper = key.toUpperCase();
-
-            // Check if key contains strike and option type
-            if (key.includes(strikeStr) && key.includes(` ${optionType} `)) {
-              // Check if it's for the right instrument
-              if (keyUpper.includes(instrumentName)) {
-                if (data.ltp && data.ltp > 0) {
-                  currentLTP = data.ltp;
-                  foundMatch = true;
-                  console.log(`MTMAnalyzer - ✅ Found LTP via fallback search for ${instrumentName} ${strikeStr} ${optionType}: ${data.ltp} (key: ${key})`);
-                }
-              }
-            }
-          });
-        }
-
-        // Calculate P&L using totalQty (lotCount * contractSize, e.g. 2 * 75 = 150)
-        const qty = position.totalQty || position.lotSize; // fallback for old saved positions
-        let pnl = 0;
-        if (position.transactionType === 'BUY') {
-          pnl = (currentLTP - position.entryLTP) * qty;
-        } else {
-          pnl = (position.entryLTP - currentLTP) * qty;
-        }
-
-        // Check if values changed
-        if (currentLTP !== position.currentLTP || pnl !== position.pnl) {
-          hasChanges = true;
-          return {
-            ...position,
-            currentLTP,
-            pnl
-          };
-        }
-
-        return position;
-      });
-
-      // Only trigger re-render if something actually changed
-      return hasChanges ? updatedPositions : prevPositions;
+  // Helper: resolve LTP for a single position from marketData
+  const resolveLTP = useCallback((position: Position): number => {
+    const exactData = marketData.get(position.instrumentKey);
+    if (exactData && exactData.ltp && exactData.ltp > 0) return exactData.ltp;
+    // Fallback fuzzy search
+    let found = position.currentLTP;
+    const strikeStr = position.strike.toString();
+    const optionType = position.optionType;
+    const instrumentName = position.instrument.toUpperCase();
+    marketData.forEach((data, key) => {
+      if (found !== position.currentLTP) return;
+      if (key.includes('NSE_INDEX') || key.includes('BSE_INDEX')) return;
+      if (key.includes(strikeStr) && key.includes(` ${optionType} `) && key.toUpperCase().includes(instrumentName)) {
+        if (data.ltp && data.ltp > 0) found = data.ltp;
+      }
     });
-  }, [marketData, positions.length]);
+    return found;
+  }, [marketData]);
 
-  // Monitor total P&L against Global TP / SL and close all positions when triggered
-  // Only fires against activeTP / activeSL — confirmed values, not mid-typing drafts
+  // Update LTP + P&L for ALL strategy tabs every tick — tabs never go stale in background
   useEffect(() => {
-    if (tpslTriggeredRef.current) return; // already triggered once — don't re-fire
-    if (positions.length === 0) return;
-    if (activeTP <= 0 && activeSL <= 0) return; // nothing set yet
+    if (marketData.size === 0) return;
+    setStrategyPositions(prev => {
+      let anyTabChanged = false;
+      const nextAll = prev.map((tabPositions, tabIdx) => {
+        if (tabPositions.length === 0) return tabPositions;
+        if (tabFrozenRef.current[tabIdx]) return tabPositions; // frozen by TP/SL
+        let tabChanged = false;
+        const updated = tabPositions.map(position => {
+          const currentLTP = resolveLTP(position);
+          const qty = position.totalQty || position.lotSize;
+          const pnl = position.transactionType === 'BUY'
+            ? (currentLTP - position.entryLTP) * qty
+            : (position.entryLTP - currentLTP) * qty;
+          if (currentLTP !== position.currentLTP || pnl !== position.pnl) {
+            tabChanged = true;
+            return { ...position, currentLTP, pnl };
+          }
+          return position;
+        });
+        if (tabChanged) anyTabChanged = true;
+        return tabChanged ? updated : tabPositions;
+      });
+      return anyTabChanged ? nextAll : prev;
+    });
+  }, [marketData, resolveLTP]);
 
-    const currentPnL = positions.reduce((sum, pos) => sum + pos.pnl, 0);
+  // Monitor ALL tabs for TP/SL hits — runs even when a tab is in the background
+  useEffect(() => {
+    strategyPositions.forEach((tabPositions, tabIdx) => {
+      if (tabTpslTriggeredRef.current[tabIdx]) return; // already fired for this tab
+      if (tabPositions.length === 0) return;
+      const tp = tabTP[tabIdx] ?? 0;
+      const sl = tabSL[tabIdx] ?? 0;
+      if (tp <= 0 && sl <= 0) return;
 
-    if (activeTP > 0 && currentPnL >= activeTP) {
-      tpslTriggeredRef.current = 'TP';
-      positionsFrozenRef.current = true;
-      setTpslTriggered('TP');
-    } else if (activeSL > 0 && currentPnL <= -activeSL) {
-      tpslTriggeredRef.current = 'SL';
-      positionsFrozenRef.current = true;
-      setTpslTriggered('SL');
-    }
-  }, [positions, activeTP, activeSL]);
+      const currentPnL = tabPositions.reduce((sum, p) => sum + p.pnl, 0);
+      let kind: 'TP' | 'SL' | null = null;
+      if (tp > 0 && currentPnL >= tp) kind = 'TP';
+      else if (sl > 0 && currentPnL <= -sl) kind = 'SL';
+      if (!kind) return;
+
+      // Mark this tab as triggered + frozen
+      tabTpslTriggeredRef.current[tabIdx] = kind;
+      tabFrozenRef.current[tabIdx] = true;
+      setTabTpslTriggered(prev => { const next = [...prev]; next[tabIdx] = kind; return next; });
+
+      // If it's a background tab, push a notification so user gets alerted
+      if (tabIdx !== activeStrategyRef.current) {
+        setBgNotifications(prev => [...prev, {
+          id: ++bgNotifIdRef.current,
+          tabIdx,
+          tabName: strategyNames[tabIdx] ?? `Strategy ${tabIdx + 1}`,
+          kind,
+          pnl: currentPnL,
+        }]);
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strategyPositions, tabTP, tabSL]);
 
   // Handle Buy Order
   const handleBuyOrder = useCallback(() => {
@@ -351,7 +481,10 @@ export default function MTMAnalyzer({
     setLotSize(1);
     setTotalQty(1);
     setEntryPrice(0);
-  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime]);
+    pushToast('buy', 'BUY Order Placed',
+      `${orderDialogData.instrument} ${orderDialogData.strike}${orderDialogData.optionType}  ·  ${lotSize} lot${lotSize !== 1 ? 's' : ''}  @  ₹${entryPrice}`
+    );
+  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime, pushToast]);
 
   // Handle Sell Order
   const handleSellOrder = useCallback(() => {
@@ -388,13 +521,21 @@ export default function MTMAnalyzer({
     setLotSize(1);
     setTotalQty(1);
     setEntryPrice(0);
-  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime]);
+    pushToast('sell', 'SELL Order Placed',
+      `${orderDialogData.instrument} ${orderDialogData.strike}${orderDialogData.optionType}  ·  ${lotSize} lot${lotSize !== 1 ? 's' : ''}  @  ₹${entryPrice}`
+    );
+  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime, pushToast]);
 
   // Handle Delete Position
   const handleDeletePosition = useCallback((positionId: string) => {
-    setPositions(prev => prev.filter(pos => pos.id !== positionId));
-    console.log('MTMAnalyzer - Deleted position:', positionId);
-  }, []);
+    setPositions(prev => {
+      const pos = prev.find(p => p.id === positionId);
+      if (pos) pushToast('delete', 'Position Removed',
+        `${pos.instrument} ${pos.strike}${pos.optionType}  ·  ${pos.transactionType}`
+      );
+      return prev.filter(p => p.id !== positionId);
+    });
+  }, [pushToast]);
 
   // Group positions by instrument and calculate P&L per group
   const groupedPositions = useMemo(() => {
@@ -586,7 +727,82 @@ export default function MTMAnalyzer({
     }
   }, [isResizing, handleResizeMove, handleResizeEnd]);
 
-  if (!isOpen) return null;
+  // Toast portal always rendered regardless of isOpen — so notifications show even when panel is closed
+  const toastPortal = (
+    <>
+      <style>{`
+        @keyframes mtm-toast-in {
+          from { opacity: 0; transform: translateX(110%); }
+          to   { opacity: 1; transform: translateX(0); }
+        }
+        @keyframes mtm-toast-out {
+          from { opacity: 1; transform: translateX(0); }
+          to   { opacity: 0; transform: translateX(110%); }
+        }
+        @keyframes mtm-toast-progress {
+          from { width: 100%; }
+          to   { width: 0%; }
+        }
+      `}</style>
+      <div style={{
+        position: 'fixed', bottom: '24px', right: '24px', zIndex: 99999,
+        display: 'flex', flexDirection: 'column', gap: '10px', pointerEvents: 'none',
+      }}>
+        {toasts.map(toast => {
+          const cfg: Record<string, { color: string; bg: string; border: string; icon: string }> = {
+            buy:          { color: '#10b981', bg: 'rgba(16,185,129,0.12)',  border: 'rgba(16,185,129,0.4)',  icon: '↑' },
+            sell:         { color: '#ef4444', bg: 'rgba(239,68,68,0.12)',   border: 'rgba(239,68,68,0.4)',   icon: '↓' },
+            delete:       { color: '#f59e0b', bg: 'rgba(245,158,11,0.12)', border: 'rgba(245,158,11,0.4)',  icon: '✕' },
+            target_set:   { color: '#10b981', bg: 'rgba(16,185,129,0.10)', border: 'rgba(16,185,129,0.35)', icon: '◎' },
+            target_clear: { color: '#9ca3af', bg: 'rgba(156,163,175,0.10)',border: 'rgba(156,163,175,0.3)', icon: '○' },
+            sl_set:       { color: '#ef4444', bg: 'rgba(239,68,68,0.10)',   border: 'rgba(239,68,68,0.35)',  icon: '⬡' },
+            sl_clear:     { color: '#9ca3af', bg: 'rgba(156,163,175,0.10)',border: 'rgba(156,163,175,0.3)', icon: '○' },
+            info:         { color: '#3b82f6', bg: 'rgba(59,130,246,0.10)', border: 'rgba(59,130,246,0.35)', icon: 'ℹ' },
+          };
+          const c = cfg[toast.kind] ?? cfg.info;
+          return (
+            <div key={toast.id} style={{
+              pointerEvents: 'all', position: 'relative',
+              display: 'flex', alignItems: 'center', gap: '12px',
+              minWidth: '280px', maxWidth: '360px', padding: '11px 14px',
+              borderRadius: '10px',
+              background: theme === 'dark' ? 'rgba(18,18,22,0.96)' : 'rgba(255,255,255,0.97)',
+              border: `1px solid ${c.border}`,
+              boxShadow: `0 4px 24px rgba(0,0,0,0.35), 0 0 0 1px ${c.border}`,
+              backdropFilter: 'blur(12px)',
+              animation: toast.exiting
+                ? 'mtm-toast-out 0.35s cubic-bezier(.4,0,.6,1) forwards'
+                : 'mtm-toast-in 0.35s cubic-bezier(.2,.8,.4,1) forwards',
+            }}>
+              <div style={{
+                width: '34px', height: '34px', borderRadius: '8px', flexShrink: 0,
+                background: c.bg, border: `1px solid ${c.border}`,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontSize: '16px', fontWeight: '800', color: c.color, lineHeight: 1,
+              }}>{c.icon}</div>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: '13px', fontWeight: '700', color: c.color, letterSpacing: '0.2px', marginBottom: '2px' }}>
+                  {toast.title}
+                </div>
+                <div style={{ fontSize: '11.5px', color: theme === 'dark' ? 'rgba(255,255,255,0.55)' : 'rgba(0,0,0,0.5)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {toast.sub}
+                </div>
+              </div>
+              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: '2px', borderRadius: '0 0 10px 10px', overflow: 'hidden' }}>
+                <div style={{
+                  height: '100%', background: c.color,
+                  animation: toast.exiting ? 'none' : 'mtm-toast-progress 3s linear forwards',
+                  width: toast.exiting ? '0%' : undefined,
+                }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+
+  if (!isOpen) return toastPortal;
 
   // Container style based on embedded mode
   const containerStyle = embedded ? {
@@ -728,220 +944,223 @@ export default function MTMAnalyzer({
         />
           </>
         )}
-        {/* Header */}
+        {/* Header — compact broker-style */}
         <div
           className="dialog-header"
           style={{
-            padding: '0.5rem 1.5rem 0.65rem 1.5rem',
             borderBottom: `1px solid ${cardBorder}`,
             display: 'flex',
             flexDirection: 'column',
             cursor: 'grab',
-            background: cardBg,
+            background: theme === 'dark' ? '#111' : '#f0f2f5',
             borderRadius: '12px 12px 0 0',
-            gap: '0.1rem',
           }}
         >
-          {/* Top row with title and close button */}
+          {/* Row 1: Title bar */}
           <div style={{
             display: 'flex',
-            justifyContent: 'space-between',
             alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '0 10px 0 14px',
+            height: '46px',
+            borderBottom: `1px solid ${cardBorder}`,
           }}>
-            <h3 style={{
-              margin: 0,
-              fontSize: '16px',
-              fontWeight: '600',
-              color: textColor
-            }}>
-              MTM Analyzer
-            </h3>
+            {/* Left: title + P&L inline */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+              <span style={{ fontSize: '15px', fontWeight: '700', color: subtleTextColor, letterSpacing: '1px', textTransform: 'uppercase' }}>MTM</span>
+              <div style={{ width: '1px', height: '18px', background: cardBorder }} />
+              <span style={{
+                fontSize: '22px',
+                fontWeight: '700',
+                color: totalPnL >= 0 ? '#10b981' : '#ef4444',
+                fontVariantNumeric: 'tabular-nums',
+                letterSpacing: '-0.3px',
+              }}>
+                {totalPnL >= 0 ? '+' : ''}₹{totalPnL.toFixed(2)}
+              </span>
+              {Object.entries(groupPnLs).map(([instrument, pnl]) => (
+                <div key={instrument} style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
+                  <div style={{ width: '1px', height: '18px', background: cardBorder }} />
+                  <span style={{ fontSize: '13px', color: subtleTextColor, fontWeight: '500' }}>{strategyNames[activeStrategy]}</span>
+                  <span style={{ fontSize: '13px', color: theme === 'dark' ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)' }}>·</span>
+                  <span style={{ fontSize: '13px', fontWeight: '600', color: subtleTextColor }}>{instrument}</span>
+                  <span style={{ fontSize: '14px', fontWeight: '700', color: pnl >= 0 ? '#10b981' : '#ef4444', fontVariantNumeric: 'tabular-nums' }}>
+                    {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
+                  </span>
+                </div>
+              ))}
+            </div>
+            {/* Right: action buttons */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              {/* Greeks Toggle Button */}
               <button
                 onClick={() => setShowGreeks(prev => !prev)}
                 title="Toggle Greeks view"
                 style={{
-                  background: showGreeks ? 'rgba(139, 92, 246, 0.15)' : 'transparent',
-                  border: showGreeks ? '1px solid rgba(139, 92, 246, 0.5)' : '1px solid transparent',
+                  background: showGreeks ? 'rgba(139,92,246,0.18)' : 'transparent',
+                  border: showGreeks ? '1px solid rgba(139,92,246,0.45)' : '1px solid transparent',
                   color: showGreeks ? '#8b5cf6' : subtleTextColor,
-                  cursor: 'pointer',
-                  padding: '0 10px',
-                  height: '28px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  borderRadius: '6px',
-                  fontSize: '12px',
-                  fontWeight: '600',
-                  letterSpacing: '0.3px',
-                  transition: 'all 0.2s',
+                  cursor: 'pointer', padding: '0 10px', height: '26px',
+                  display: 'flex', alignItems: 'center',
+                  borderRadius: '5px', fontSize: '12px', fontWeight: '700',
+                  letterSpacing: '0.4px', transition: 'all 0.15s',
                 }}
-                onMouseEnter={(e) => {
-                  if (!showGreeks) {
-                    e.currentTarget.style.background = 'rgba(139, 92, 246, 0.1)';
-                    e.currentTarget.style.color = '#8b5cf6';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!showGreeks) {
-                    e.currentTarget.style.background = 'transparent';
-                    e.currentTarget.style.color = subtleTextColor;
-                  }
-                }}
-              >
-                Greeks
-              </button>
-              {/* Chart button - Opens chart in right panel if embedded, otherwise opens in new tab */}
+                onMouseEnter={e => { if (!showGreeks) { e.currentTarget.style.background = 'rgba(139,92,246,0.1)'; e.currentTarget.style.color = '#8b5cf6'; } }}
+                onMouseLeave={e => { if (!showGreeks) { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = subtleTextColor; } }}
+              >Δ Greeks</button>
               <button
-                onClick={() => {
-                  if (embedded && onOpenChart) {
-                    // In embedded mode, open chart in the right panel
-                    onOpenChart();
-                  } else {
-                    // Save positions to localStorage for the new tab to read
-                    localStorage.setItem('mtm-analyzer-positions', JSON.stringify(positions));
-                    // Open standalone MTM Analyzer in a new tab
-                    const url = `${window.location.origin}${window.location.pathname}?view=mtm-analyzer`;
-                    window.open(url, '_blank');
-                  }
-                }}
-                title={embedded ? "Open chart" : "Open in new tab"}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: subtleTextColor,
-                  cursor: 'pointer',
-                  padding: '0',
-                  width: '32px',
-                  height: '32px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  borderRadius: '6px',
-                  transition: 'all 0.2s',
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.background = cardBg;
-                  e.currentTarget.style.color = textColor;
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = 'transparent';
-                  e.currentTarget.style.color = subtleTextColor;
-                }}
+                onClick={() => { if (embedded && onOpenChart) { onOpenChart(); } else { localStorage.setItem('mtm-analyzer-positions', JSON.stringify(positions)); window.open(`${window.location.origin}${window.location.pathname}?view=mtm-analyzer`, '_blank'); } }}
+                title={embedded ? 'Open chart' : 'Open in new tab'}
+                style={{ background: 'transparent', border: '1px solid transparent', color: subtleTextColor, cursor: 'pointer', padding: '0', width: '30px', height: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '5px', transition: 'all 0.15s' }}
+                onMouseEnter={e => { e.currentTarget.style.background = cardBorder; e.currentTarget.style.color = textColor; }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = subtleTextColor; }}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                  <path d="M4 4V19C4 19.5523 4.44772 20 5 20H20M8 16L10.5 10.5L13.5 13.5L17.2727 7L20 9.66667" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
-                </svg>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 4V19C4 19.5523 4.44772 20 5 20H20M8 16L10.5 10.5L13.5 13.5L17.2727 7L20 9.66667" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"/></svg>
               </button>
-              {/* Close button */}
               <button
                 onClick={onClose}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: subtleTextColor,
-                  fontSize: '24px',
-                  cursor: 'pointer',
-                  padding: '0',
-                  width: '32px',
-                  height: '32px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  borderRadius: '6px',
-                  transition: 'all 0.2s',
-                }}
-                onMouseEnter={(e) => {
-                  e.currentTarget.style.background = cardBg;
-                  e.currentTarget.style.color = textColor;
-                }}
-                onMouseLeave={(e) => {
-                  e.currentTarget.style.background = 'transparent';
-                  e.currentTarget.style.color = subtleTextColor;
-                }}
-              >
-                ×
-              </button>
+                style={{ background: 'transparent', border: '1px solid transparent', color: subtleTextColor, fontSize: '20px', cursor: 'pointer', padding: '0', width: '30px', height: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '5px', transition: 'all 0.15s', lineHeight: 1 }}
+                onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.12)'; e.currentTarget.style.color = '#ef4444'; }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = subtleTextColor; }}
+              >×</button>
             </div>
           </div>
 
-          {/* P&L Summary - Total and Group-wise */}
+          {/* Row 2: Strategy tabs + TP/SL */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'center',
-            gap: '2rem',
+            padding: '0 10px',
+            height: '36px',
+            gap: '6px',
           }}>
-            {/* Total P&L */}
-            <div style={{
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              gap: '0.1rem',
-            }}>
-              <div style={{
-                fontSize: '11px',
-                color: subtleTextColor,
-                fontWeight: '500',
-                letterSpacing: '0.5px',
-              }}>
-                TOTAL P&L
-              </div>
-              <div style={{
-                fontSize: '26px',
-                fontWeight: '700',
-                color: totalPnL >= 0 ? '#10b981' : '#ef4444',
-                textShadow: totalPnL >= 0
-                  ? '0 2px 8px rgba(16, 185, 129, 0.3)'
-                  : '0 2px 8px rgba(239, 68, 68, 0.3)',
-              }}>
-                {totalPnL >= 0 ? '+' : ''}₹{totalPnL.toFixed(2)}
-              </div>
+            {/* Left scroll arrow */}
+            <button
+              onClick={() => { tabsScrollRef.current?.scrollBy({ left: -120, behavior: 'smooth' }); }}
+              style={{ background: 'transparent', border: 'none', color: subtleTextColor, cursor: 'pointer', padding: '0', width: '16px', height: '26px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '12px', lineHeight: 1 }}
+              title="Scroll tabs left"
+            >‹</button>
+            {/* Tabs — scrollable, never pushes into TP/SL */}
+            <div ref={tabsScrollRef} style={{ display: 'flex', alignItems: 'center', gap: '2px', flex: 1, minWidth: 0, overflowX: 'auto', scrollbarWidth: 'none' }}>
+            {strategyNames.map((name, idx) => {
+              const tabPnL = (strategyPositions[idx] ?? []).reduce((s, p) => s + p.pnl, 0);
+              const hasPositions = (strategyPositions[idx] ?? []).length > 0;
+              const isActive = idx === activeStrategy;
+
+              return (
+                <div
+                  key={idx}
+                  onClick={() => setActiveStrategy(idx)}
+                  className="mtm-tab-item"
+                  style={{
+                    display: 'flex', alignItems: 'center', gap: '5px',
+                    padding: '0 6px 0 10px', height: '30px',
+                    borderRadius: '6px', cursor: 'pointer',
+                    background: isActive ? (theme === 'dark' ? 'rgba(59,130,246,0.2)' : 'rgba(59,130,246,0.14)') : 'transparent',
+                    border: isActive ? '1px solid rgba(59,130,246,0.45)' : `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}`,
+                    transition: 'all 0.12s', whiteSpace: 'nowrap', flexShrink: 0, position: 'relative',
+                  }}
+                  onMouseEnter={e => { if (!isActive) e.currentTarget.style.background = theme === 'dark' ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.05)'; (e.currentTarget.querySelector('.mtm-tab-close') as HTMLElement | null)?.style && ((e.currentTarget.querySelector('.mtm-tab-close') as HTMLElement).style.opacity = '1'); }}
+                  onMouseLeave={e => { if (!isActive) e.currentTarget.style.background = 'transparent'; (e.currentTarget.querySelector('.mtm-tab-close') as HTMLElement | null)?.style && ((e.currentTarget.querySelector('.mtm-tab-close') as HTMLElement).style.opacity = isActive ? '0.5' : '0'); }}
+                >
+                  {/* Docker-style container icon */}
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" style={{ flexShrink: 0 }}>
+                    <rect x="1" y="5" width="4" height="3" rx="0.6" fill={isActive ? '#3b82f6' : (theme === 'dark' ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.25)')}/>
+                    <rect x="6" y="5" width="4" height="3" rx="0.6" fill={isActive ? '#3b82f6' : (theme === 'dark' ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.25)')}/>
+                    <rect x="11" y="5" width="4" height="3" rx="0.6" fill={isActive ? '#3b82f6' : (theme === 'dark' ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.25)')}/>
+                    <rect x="6" y="1" width="4" height="3" rx="0.6" fill={isActive ? 'rgba(59,130,246,0.6)' : (theme === 'dark' ? 'rgba(255,255,255,0.18)' : 'rgba(0,0,0,0.15)')}/>
+                    <path d="M1 9.5 C1 9.5 2 13 8 13 C14 13 15 9.5 15 9.5" stroke={isActive ? '#3b82f6' : (theme === 'dark' ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.18)')} strokeWidth="1.2" strokeLinecap="round" fill="none"/>
+                  </svg>
+                  {editingTabIndex === idx ? (
+                    <input
+                      autoFocus
+                      value={editingTabName}
+                      onChange={e => setEditingTabName(e.target.value)}
+                      onBlur={() => {
+                        const trimmed = editingTabName.trim();
+                        setStrategyNames(prev => { const next = [...prev]; next[idx] = trimmed || `Strategy ${idx + 1}`; return next; });
+                        setEditingTabIndex(null);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') {
+                          const trimmed = editingTabName.trim();
+                          setStrategyNames(prev => { const next = [...prev]; next[idx] = trimmed || `Strategy ${idx + 1}`; return next; });
+                          setEditingTabIndex(null);
+                        }
+                        if (e.key === 'Escape') setEditingTabIndex(null);
+                        e.stopPropagation();
+                      }}
+                      onClick={e => e.stopPropagation()}
+                      style={{ background: 'transparent', border: `1px solid rgba(59,130,246,0.5)`, borderRadius: '3px', color: textColor, fontSize: '13px', fontWeight: '600', outline: 'none', width: `${Math.max(70, name.length * 8)}px`, padding: '0 4px', height: '22px' }}
+                    />
+                  ) : (
+                    <span
+                      onDoubleClick={e => { e.stopPropagation(); setEditingTabIndex(idx); setEditingTabName(name); }}
+                      style={{ fontSize: '13px', fontWeight: isActive ? '700' : '500', color: isActive ? '#3b82f6' : subtleTextColor }}
+                    >{name}</span>
+                  )}
+                  {hasPositions && (
+                    <span style={{ fontSize: '11px', fontWeight: '700', color: tabPnL >= 0 ? '#10b981' : '#ef4444', background: tabPnL >= 0 ? 'rgba(16,185,129,0.14)' : 'rgba(239,68,68,0.14)', borderRadius: '3px', padding: '0 5px', height: '17px', display: 'flex', alignItems: 'center' }}>
+                      {tabPnL >= 0 ? '+' : ''}₹{Math.abs(tabPnL) >= 1000 ? `${(tabPnL / 1000).toFixed(1)}k` : tabPnL.toFixed(0)}
+                    </span>
+                  )}
+                  {/* Close (delete) tab button */}
+                  <button
+                    className="mtm-tab-close"
+                    onClick={e => {
+                      e.stopPropagation();
+                      if (strategyNames.length === 1) {
+                        // Only one tab — just clear its positions and reset name
+                        setStrategyPositions([[]]);
+                        setStrategyNames([`Strategy 1`]);
+                        setActiveStrategy(0);
+                        return;
+                      }
+                      // Remove this tab
+                      setStrategyPositions(prev => prev.filter((_, i) => i !== idx));
+                      setStrategyNames(prev => prev.filter((_, i) => i !== idx));
+                      // Adjust active strategy index
+                      setActiveStrategy(prev => {
+                        if (prev > idx) return prev - 1;
+                        if (prev === idx) return Math.max(0, idx - 1);
+                        return prev;
+                      });
+                    }}
+                    title={strategyNames.length === 1 ? 'Clear tab' : 'Close tab'}
+                    style={{
+                      background: 'transparent', border: 'none', cursor: 'pointer',
+                      color: theme === 'dark' ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.4)',
+                      width: '16px', height: '16px', display: 'flex', alignItems: 'center',
+                      justifyContent: 'center', borderRadius: '3px', padding: '0', flexShrink: 0,
+                      fontSize: '14px', lineHeight: 1, marginLeft: '2px',
+                      opacity: isActive ? '0.5' : '0', transition: 'opacity 0.15s, background 0.15s',
+                    }}
+                    onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.18)'; e.currentTarget.style.color = '#ef4444'; e.currentTarget.style.opacity = '1'; }}
+                    onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = theme === 'dark' ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.4)'; e.currentTarget.style.opacity = isActive ? '0.5' : '0'; }}
+                  >×</button>
+                </div>
+              );
+            })}
+            <button
+              onClick={() => { const newIdx = strategyNames.length; setStrategyNames(prev => [...prev, `Strategy ${newIdx + 1}`]); setStrategyPositions(prev => [...prev, []]); setActiveStrategy(newIdx); }}
+              title="Add strategy"
+              style={{ background: 'transparent', border: `1px dashed ${cardBorder}`, borderRadius: '6px', color: subtleTextColor, cursor: 'pointer', fontSize: '16px', width: '30px', height: '30px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, marginLeft: '2px' }}
+            >+</button>
             </div>
+            {/* Right scroll arrow */}
+            <button
+              onClick={() => { tabsScrollRef.current?.scrollBy({ left: 120, behavior: 'smooth' }); }}
+              style={{ background: 'transparent', border: 'none', color: subtleTextColor, cursor: 'pointer', padding: '0', width: '16px', height: '26px', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0, fontSize: '12px', lineHeight: 1 }}
+              title="Scroll tabs right"
+            >›</button>
 
-            {/* Group-wise P&L */}
-            {Object.keys(groupedPositions).length > 0 && (
-              <div style={{
-                display: 'flex',
-                gap: '1.5rem',
-                alignItems: 'center',
-              }}>
-                {Object.entries(groupPnLs).map(([instrument, pnl]) => (
-                  <div key={instrument} style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    gap: '0.2rem',
-                  }}>
-                    <div style={{
-                      fontSize: '11px',
-                      color: subtleTextColor,
-                      fontWeight: '600',
-                      letterSpacing: '0.5px',
-                    }}>
-                      {instrument}
-                    </div>
-                    <div style={{
-                      fontSize: '18px',
-                      fontWeight: '700',
-                      color: pnl >= 0 ? '#10b981' : '#ef4444',
-                    }}>
-                      {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Global TP / SL inputs */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginLeft: 'auto' }}>
+            {/* TP / SL inline */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0, marginLeft: '4px' }}>
               {/* Take Profit pill */}
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
-                height: '32px',
-                borderRadius: '7px',
+                height: '28px',
+                borderRadius: '6px',
                 overflow: 'hidden',
                 border: activeTP > 0 ? '1px solid rgba(16, 185, 129, 0.55)' : `1px solid ${inputBorder}`,
                 background: activeTP > 0 ? 'rgba(16, 185, 129, 0.08)' : (theme === 'dark' ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
@@ -959,13 +1178,13 @@ export default function MTMAnalyzer({
                   whiteSpace: 'nowrap',
                 }}>
                   {/* Target icon */}
-                  <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                  <svg width="13" height="13" viewBox="0 0 12 12" fill="none">
                     <circle cx="6" cy="6" r="5" stroke="#10b981" strokeWidth="1.5"/>
                     <circle cx="6" cy="6" r="2.5" fill="#10b981"/>
                   </svg>
-                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#10b981', letterSpacing: '0.4px' }}>TARGET</span>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#10b981', letterSpacing: '0.3px' }}>TARGET</span>
                   {activeTP > 0 && (
-                    <span style={{ fontSize: '11px', fontWeight: '700', color: '#10b981' }}>₹{activeTP}</span>
+                    <span style={{ fontSize: '13px', fontWeight: '700', color: '#10b981' }}>₹{activeTP}</span>
                   )}
                 </div>
                 <input
@@ -976,17 +1195,25 @@ export default function MTMAnalyzer({
                   onChange={(e) => setGlobalTPDraft(e.target.value)}
                   onBlur={() => {
                     const v = parseFloat(globalTPDraft);
-                    setActiveTP(!isNaN(v) && v > 0 ? v : 0);
-                    tpslTriggeredRef.current = null;
-                    positionsFrozenRef.current = false;
+                    const newTP = !isNaN(v) && v > 0 ? v : 0;
+                    setActiveTP(newTP);
+                    tabTpslTriggeredRef.current[activeStrategy] = null;
+                    tabFrozenRef.current[activeStrategy] = false;
                     setTpslTriggered(null);
+                    const tabLabel = strategyNames[activeStrategy] ?? `Strategy ${activeStrategy + 1}`;
+                    if (newTP > 0) pushToast('target_set', 'Target Set', `₹${newTP} profit target on ${tabLabel}`);
+                    else if (activeTP > 0) pushToast('target_clear', 'Target Cleared', `Removed profit target on ${tabLabel}`);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       const v = parseFloat(globalTPDraft);
-                      setActiveTP(!isNaN(v) && v > 0 ? v : 0);
-                      tpslTriggeredRef.current = null;
+                      const newTP = !isNaN(v) && v > 0 ? v : 0;
+                      setActiveTP(newTP);
+                      tabTpslTriggeredRef.current[activeStrategy] = null;
                       setTpslTriggered(null);
+                      const tabLabel = strategyNames[activeStrategy] ?? `Strategy ${activeStrategy + 1}`;
+                      if (newTP > 0) pushToast('target_set', 'Target Set', `₹${newTP} profit target on ${tabLabel}`);
+                      else if (activeTP > 0) pushToast('target_clear', 'Target Cleared', `Removed profit target on ${tabLabel}`);
                       (e.target as HTMLInputElement).blur();
                     }
                     if (e.key === 'Escape') {
@@ -1016,8 +1243,8 @@ export default function MTMAnalyzer({
               <div style={{
                 display: 'flex',
                 alignItems: 'center',
-                height: '30px',
-                borderRadius: '7px',
+                height: '28px',
+                borderRadius: '6px',
                 overflow: 'hidden',
                 border: activeSL > 0 ? '1px solid rgba(239, 68, 68, 0.55)' : `1px solid ${inputBorder}`,
                 background: activeSL > 0 ? 'rgba(239, 68, 68, 0.08)' : (theme === 'dark' ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
@@ -1035,13 +1262,13 @@ export default function MTMAnalyzer({
                   whiteSpace: 'nowrap',
                 }}>
                   {/* Shield / SL icon */}
-                  <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                  <svg width="13" height="13" viewBox="0 0 12 12" fill="none">
                     <path d="M6 1L10.5 3V6.5C10.5 8.8 8.5 10.5 6 11C3.5 10.5 1.5 8.8 1.5 6.5V3L6 1Z" stroke="#ef4444" strokeWidth="1.4" strokeLinejoin="round"/>
                     <path d="M4 6l1.5 1.5L8 4.5" stroke="#ef4444" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"/>
                   </svg>
-                  <span style={{ fontSize: '11px', fontWeight: '700', color: '#ef4444', letterSpacing: '0.4px' }}>SL</span>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#ef4444', letterSpacing: '0.3px' }}>SL</span>
                   {activeSL > 0 && (
-                    <span style={{ fontSize: '11px', fontWeight: '700', color: '#ef4444' }}>₹{activeSL}</span>
+                    <span style={{ fontSize: '13px', fontWeight: '700', color: '#ef4444' }}>₹{activeSL}</span>
                   )}
                 </div>
                 <input
@@ -1052,17 +1279,25 @@ export default function MTMAnalyzer({
                   onChange={(e) => setGlobalSLDraft(e.target.value)}
                   onBlur={() => {
                     const v = parseFloat(globalSLDraft);
-                    setActiveSL(!isNaN(v) && v > 0 ? v : 0);
-                    tpslTriggeredRef.current = null;
-                    positionsFrozenRef.current = false;
+                    const newSL = !isNaN(v) && v > 0 ? v : 0;
+                    setActiveSL(newSL);
+                    tabTpslTriggeredRef.current[activeStrategy] = null;
+                    tabFrozenRef.current[activeStrategy] = false;
                     setTpslTriggered(null);
+                    const tabLabel = strategyNames[activeStrategy] ?? `Strategy ${activeStrategy + 1}`;
+                    if (newSL > 0) pushToast('sl_set', 'Stop Loss Set', `₹${newSL} stop loss on ${tabLabel}`);
+                    else if (activeSL > 0) pushToast('sl_clear', 'Stop Loss Cleared', `Removed stop loss on ${tabLabel}`);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       const v = parseFloat(globalSLDraft);
-                      setActiveSL(!isNaN(v) && v > 0 ? v : 0);
-                      tpslTriggeredRef.current = null;
+                      const newSL = !isNaN(v) && v > 0 ? v : 0;
+                      setActiveSL(newSL);
+                      tabTpslTriggeredRef.current[activeStrategy] = null;
                       setTpslTriggered(null);
+                      const tabLabel = strategyNames[activeStrategy] ?? `Strategy ${activeStrategy + 1}`;
+                      if (newSL > 0) pushToast('sl_set', 'Stop Loss Set', `₹${newSL} stop loss on ${tabLabel}`);
+                      else if (activeSL > 0) pushToast('sl_clear', 'Stop Loss Cleared', `Removed stop loss on ${tabLabel}`);
                       (e.target as HTMLInputElement).blur();
                     }
                     if (e.key === 'Escape') {
@@ -1121,8 +1356,8 @@ export default function MTMAnalyzer({
               <button
                 onClick={() => {
                   setTpslTriggered(null);
-                  tpslTriggeredRef.current = null;
-                  positionsFrozenRef.current = false;
+                  tabTpslTriggeredRef.current[activeStrategy] = null;
+                  tabFrozenRef.current[activeStrategy] = false;
                 }}
                 style={{
                   background: 'transparent',
@@ -1136,6 +1371,38 @@ export default function MTMAnalyzer({
               >×</button>
             </div>
           )}
+
+          {/* Background-tab TP/SL notification toasts */}
+          {bgNotifications.map(notif => (
+            <div key={notif.id} style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              padding: '0.5rem 0.75rem', marginBottom: '4px', borderRadius: '8px',
+              background: notif.kind === 'TP' ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)',
+              border: `1px solid ${notif.kind === 'TP' ? 'rgba(16,185,129,0.45)' : 'rgba(239,68,68,0.45)'}`,
+            }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <span style={{ fontSize: '16px' }}>{notif.kind === 'TP' ? '✅' : '🛑'}</span>
+                <div>
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: notif.kind === 'TP' ? '#10b981' : '#ef4444' }}>
+                    {notif.kind === 'TP' ? 'Target Reached' : 'Stop Loss Hit'} — <span style={{ fontWeight: '400', color: subtleTextColor }}>{notif.tabName}</span>
+                  </div>
+                  <div style={{ fontSize: '11px', color: subtleTextColor }}>
+                    P&L: <span style={{ fontWeight: '700', color: notif.pnl >= 0 ? '#10b981' : '#ef4444' }}>{notif.pnl >= 0 ? '+' : ''}₹{Math.abs(notif.pnl) >= 1000 ? `${(notif.pnl / 1000).toFixed(1)}k` : notif.pnl.toFixed(0)}</span>
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <button
+                  onClick={() => { setActiveStrategy(notif.tabIdx); setBgNotifications(prev => prev.filter(n => n.id !== notif.id)); }}
+                  style={{ background: notif.kind === 'TP' ? 'rgba(16,185,129,0.2)' : 'rgba(239,68,68,0.2)', border: 'none', borderRadius: '4px', color: notif.kind === 'TP' ? '#10b981' : '#ef4444', cursor: 'pointer', fontSize: '11px', fontWeight: '700', padding: '3px 8px' }}
+                >View Tab</button>
+                <button
+                  onClick={() => setBgNotifications(prev => prev.filter(n => n.id !== notif.id))}
+                  style={{ background: 'transparent', border: 'none', color: subtleTextColor, cursor: 'pointer', fontSize: '16px', lineHeight: 1, padding: '0 2px' }}
+                >×</button>
+              </div>
+            </div>
+          ))}
 
           {positions.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
@@ -1167,7 +1434,7 @@ export default function MTMAnalyzer({
                         color: textColor,
                         letterSpacing: '0.3px'
                       }}>
-                        {instrument}
+                        {strategyNames[activeStrategy]} — {instrument}
                       </div>
                       <div style={{
                         fontSize: '14px',
@@ -1583,7 +1850,7 @@ export default function MTMAnalyzer({
             background: cardBg,
             borderRadius: '0 0 12px 12px',
           }}>
-            <MTMChart positions={positions} theme={theme} />
+            <MTMChart key={activeStrategy} positions={positions} theme={theme} strategyName={strategyNames[activeStrategy]} />
           </div>
         )}
       </div>
@@ -1910,6 +2177,8 @@ export default function MTMAnalyzer({
           </div>
         </div>
       )}
+
+      {toastPortal}
     </>
   );
 }

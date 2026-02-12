@@ -1,4 +1,74 @@
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
+
+// ── Execute Destination Modal ──────────────────────────────────────────────────
+interface ExecuteDestinationModalProps {
+  isDark: boolean;
+  strategyCount: number;
+  onSelect: (strategyIndex: number) => void; // -1 = MTM active tab, 0+ = strategy slot
+  onCancel: () => void;
+}
+
+export function ExecuteDestinationModal({ isDark, strategyCount, onSelect, onCancel }: ExecuteDestinationModalProps) {
+  const bg     = isDark ? '#1a1a1e' : '#ffffff';
+  const cardBg = isDark ? '#111111' : '#f5f5f7';
+  const border = isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.12)';
+  const text   = isDark ? '#e5e7eb' : '#111827';
+  const subtle = isDark ? '#6b7280' : '#9ca3af';
+
+  return (
+    <div
+      style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3500 }}
+      onClick={onCancel}
+    >
+      <div
+        style={{ background: bg, borderRadius: '14px', padding: '28px', minWidth: '340px', maxWidth: '420px', boxShadow: '0 24px 64px rgba(0,0,0,0.6)', border: `1px solid ${border}` }}
+        onClick={e => e.stopPropagation()}
+      >
+        <div style={{ marginBottom: '20px' }}>
+          <div style={{ fontSize: '17px', fontWeight: '700', color: text, marginBottom: '4px' }}>Send to Strategy Holder</div>
+          <div style={{ fontSize: '12px', color: subtle }}>Choose which strategy to add these positions to</div>
+        </div>
+
+        {/* Strategy slots */}
+        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginBottom: '16px' }}>
+          {Array.from({ length: strategyCount }, (_, i) => i).map(idx => (
+            <button
+              key={idx}
+              onClick={() => onSelect(idx)}
+              style={{
+                padding: '10px 12px', borderRadius: '8px', border: `1px solid ${border}`,
+                background: cardBg, color: text, fontSize: '12px', fontWeight: '600',
+                cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '6px',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.borderColor = 'rgba(59,130,246,0.45)'; e.currentTarget.style.color = '#3b82f6'; }}
+              onMouseLeave={e => { e.currentTarget.style.borderColor = border; e.currentTarget.style.color = text; }}
+            >
+              <span>📁</span> Strategy {idx + 1}
+            </button>
+          ))}
+          {/* Auto-create next strategy */}
+          <button
+            onClick={() => onSelect(strategyCount)}
+            style={{
+              padding: '10px 12px', borderRadius: '8px', border: `1px dashed ${border}`,
+              background: 'transparent', color: subtle, fontSize: '12px', fontWeight: '600',
+              cursor: 'pointer', textAlign: 'left', display: 'flex', alignItems: 'center', gap: '6px',
+            }}
+            onMouseEnter={e => { e.currentTarget.style.borderColor = 'rgba(59,130,246,0.4)'; e.currentTarget.style.color = '#3b82f6'; }}
+            onMouseLeave={e => { e.currentTarget.style.borderColor = border; e.currentTarget.style.color = subtle; }}
+          >
+            <span>➕</span> New Strategy {strategyCount + 1}
+          </button>
+        </div>
+
+        <button
+          onClick={onCancel}
+          style={{ width: '100%', padding: '8px', background: 'transparent', border: `1px solid ${border}`, borderRadius: '6px', color: subtle, cursor: 'pointer', fontSize: '12px' }}
+        >Cancel</button>
+      </div>
+    </div>
+  );
+}
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 export interface BasketOrderItem {
@@ -13,7 +83,7 @@ export interface BasketOrderItem {
   lots: number;
   price: number; // limit price (0 = market)
   orderType: 'MARKET' | 'LIMIT';
-  status: 'PENDING' | 'EXECUTING' | 'DONE' | 'FAILED';
+  status: 'PENDING' | 'EXECUTING' | 'DONE' | 'FAILED' | 'CLOSED';
   errorMsg?: string;
 }
 
@@ -194,19 +264,22 @@ export function OrderDialog({ data, isDark, onClose, onPlaceDirect, onAddToBaske
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  BasketOrderPanel — Zerodha-style table layout
+//  BasketOrderPanel — top dropdown tray (slides down from top, hides up)
 // ══════════════════════════════════════════════════════════════════════════════
 interface BasketOrderPanelProps {
   items: BasketOrderItem[];
   isDark: boolean;
   onClose: () => void;
   onRemove: (id: string) => void;
+  onCloseOrder: (id: string) => void;
   onExecuteAll: () => void;
   onClearAll: () => void;
   isExecuting: boolean;
 }
 
-export function BasketOrderPanel({ items, isDark, onClose, onRemove, onExecuteAll, onClearAll, isExecuting }: BasketOrderPanelProps) {
+export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrder, onExecuteAll, onClearAll, isExecuting }: BasketOrderPanelProps) {
+  const [collapsed, setCollapsed] = useState(false);
+
   const bg      = isDark ? '#111114' : '#ffffff';
   const border  = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.09)';
   const text    = isDark ? '#e5e7eb' : '#111827';
@@ -223,7 +296,7 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onExecuteAl
     strike:     80,
     type:       100,
     status:     90,
-    del:        44,
+    del:        70,
   };
 
   const thStyle = (w: number): React.CSSProperties => ({
@@ -242,168 +315,193 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onExecuteAl
   return (
     <>
       <style>{`
-        @keyframes basket-slide-in {
-          from { transform: translateX(100%); }
-          to   { transform: translateX(0); }
+        @keyframes basket-slide-down {
+          from { transform: translateX(-50%) translateY(-100%); opacity: 0; }
+          to   { transform: translateX(-50%) translateY(0);     opacity: 1; }
         }
       `}</style>
 
-      {/* Backdrop */}
-      <div
-        style={{
-          position: 'fixed', inset: 0,
-          background: 'rgba(0,0,0,0.45)',
-          zIndex: 2499,
-        }}
-        onClick={onClose}
-      />
+      {/* Backdrop — click outside to collapse */}
+      {!collapsed && (
+        <div
+          style={{ position: 'fixed', inset: 0, zIndex: 2499 }}
+          onClick={() => setCollapsed(true)}
+        />
+      )}
 
-      {/* Drawer */}
+      {/* Tray — slides down from top, centered horizontally */}
       <div style={{
         position: 'fixed',
-        top: 0, right: 0, bottom: 0,
-        width: '580px',
+        top: 0,
+        left: '50%',
+        transform: 'translateX(-50%)',
+        width: '860px',
+        maxWidth: '98vw',
         background: bg,
+        borderBottom: `1px solid ${border}`,
         borderLeft: `1px solid ${border}`,
-        boxShadow: '-12px 0 48px rgba(0,0,0,0.5)',
+        borderRight: `1px solid ${border}`,
+        borderRadius: '0 0 14px 14px',
+        boxShadow: '0 12px 48px rgba(0,0,0,0.5)',
         zIndex: 2500,
         display: 'flex',
         flexDirection: 'column',
         fontFamily: 'Inter, -apple-system, sans-serif',
-        animation: 'basket-slide-in 0.22s cubic-bezier(0.4,0,0.2,1)',
+        animation: 'basket-slide-down 0.26s cubic-bezier(0.4,0,0.2,1) forwards',
+        overflow: 'hidden',
       }}>
 
-        {/* ── Header ── */}
+        {/* ── Header bar ── */}
         <div style={{
-          padding: '18px 24px 16px',
-          borderBottom: `1px solid ${border}`,
+          padding: '13px 20px',
           background: headBg,
+          borderBottom: collapsed ? 'none' : `1px solid ${border}`,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           flexShrink: 0,
         }}>
+          {/* Left: title + count + stats */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <span style={{ fontSize: '18px' }}>🧺</span>
-            <span style={{ fontSize: '17px', fontWeight: '700', color: text }}>Basket Orders</span>
+            <span style={{ fontSize: '16px' }}>🧺</span>
+            <span style={{ fontSize: '15px', fontWeight: '700', color: text }}>Basket Orders</span>
             {items.length > 0 && (
               <span style={{
-                fontSize: '12px', fontWeight: '700',
-                background: 'rgba(59,130,246,0.15)',
-                color: '#3b82f6',
-                borderRadius: '12px',
-                padding: '3px 10px',
+                fontSize: '11px', fontWeight: '700',
+                background: 'rgba(59,130,246,0.15)', color: '#3b82f6',
+                borderRadius: '10px', padding: '2px 8px',
               }}>{items.length}</span>
             )}
-          </div>
-          <button
-            onClick={onClose}
-            style={{ background: 'transparent', border: 'none', color: subtle, cursor: 'pointer', fontSize: '22px', lineHeight: 1, padding: '4px 6px', borderRadius: '6px' }}
-            onMouseEnter={e => (e.currentTarget.style.color = text)}
-            onMouseLeave={e => (e.currentTarget.style.color = subtle)}
-          >×</button>
-        </div>
-
-        {/* ── Table ── */}
-        <div style={{ flex: 1, overflowY: 'auto' }}>
-          {items.length === 0 ? (
-            <div style={{ textAlign: 'center', padding: '80px 24px', color: subtle, fontSize: '14px' }}>
-              <div style={{ fontSize: '40px', marginBottom: '12px', opacity: 0.3 }}>🧺</div>
-              No orders in basket yet.
-              <div style={{ fontSize: '12px', marginTop: '6px' }}>Click any option cell to add an order.</div>
-            </div>
-          ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
-              <thead style={{ position: 'sticky', top: 0, zIndex: 1 }}>
-                <tr style={{ background: headBg, height: '38px' }}>
-                  <th style={thStyle(COL.instrument)}>Instrument</th>
-                  <th style={{ ...thStyle(COL.bs), textAlign: 'center' }}>B/S</th>
-                  <th style={{ ...thStyle(COL.lots), textAlign: 'center' }}>Lots</th>
-                  <th style={{ ...thStyle(COL.strike), textAlign: 'right' }}>Strike</th>
-                  <th style={{ ...thStyle(COL.type), textAlign: 'center' }}>Order Type</th>
-                  <th style={{ ...thStyle(COL.status), textAlign: 'center' }}>Status</th>
-                  <th style={{ ...thStyle(COL.del), textAlign: 'center' }}></th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((item, idx) => (
-                  <BasketTableRow
-                    key={item.id}
-                    item={item}
-                    isDark={isDark}
-                    onRemove={onRemove}
-                    isEven={idx % 2 === 0}
-                    rowHover={rowHover}
-                    border={border}
-                    text={text}
-                    subtle={subtle}
-                    COL={COL}
-                  />
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
-
-        {/* ── Footer ── */}
-        <div style={{
-          padding: '16px 24px',
-          borderTop: `1px solid ${border}`,
-          background: headBg,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          flexShrink: 0,
-          gap: '12px',
-        }}>
-          <span style={{ fontSize: '12px', color: subtle }}>
-            {pendingCount} pending · {items.filter(i => i.status === 'DONE').length} done
-            {items.filter(i => i.status === 'FAILED').length > 0 && (
-              <span style={{ color: '#ef4444' }}> · {items.filter(i => i.status === 'FAILED').length} failed</span>
+            {!collapsed && (
+              <span style={{ fontSize: '12px', color: subtle }}>
+                {pendingCount} pending · {items.filter(i => i.status === 'DONE').length} done
+                {items.filter(i => i.status === 'FAILED').length > 0 && (
+                  <span style={{ color: '#ef4444' }}> · {items.filter(i => i.status === 'FAILED').length} failed</span>
+                )}
+              </span>
             )}
-          </span>
-          <div style={{ display: 'flex', gap: '10px' }}>
+          </div>
+
+          {/* Right: up/down arrow + close */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
             <button
-              onClick={onClearAll}
-              disabled={isExecuting}
+              onClick={() => setCollapsed(c => !c)}
+              title={collapsed ? 'Expand' : 'Collapse'}
               style={{
-                padding: '9px 20px',
-                borderRadius: '8px',
-                fontWeight: '600',
-                fontSize: '13px',
-                cursor: isExecuting ? 'not-allowed' : 'pointer',
-                background: 'transparent',
-                color: subtle,
-                border: `1px solid ${border}`,
-                opacity: isExecuting ? 0.5 : 1,
-                transition: 'all 0.15s',
+                background: 'transparent', border: 'none', color: subtle,
+                cursor: 'pointer', padding: '4px 6px', borderRadius: '6px',
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                transition: 'color 0.15s',
               }}
-              onMouseEnter={e => { if (!isExecuting) e.currentTarget.style.color = '#ef4444'; }}
-              onMouseLeave={e => { e.currentTarget.style.color = subtle; }}
+              onMouseEnter={e => (e.currentTarget.style.color = text)}
+              onMouseLeave={e => (e.currentTarget.style.color = subtle)}
             >
-              Clear all
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none"
+                style={{ transition: 'transform 0.2s', transform: collapsed ? 'rotate(180deg)' : 'rotate(0deg)' }}>
+                <path d="M3 10L8 5L13 10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+              </svg>
             </button>
             <button
-              onClick={onExecuteAll}
-              disabled={isExecuting || pendingCount === 0}
+              onClick={onClose}
+              title="Close basket"
               style={{
-                padding: '9px 28px',
-                borderRadius: '8px',
-                fontWeight: '700',
-                fontSize: '14px',
-                cursor: isExecuting || pendingCount === 0 ? 'not-allowed' : 'pointer',
-                background: isExecuting || pendingCount === 0 ? 'rgba(34,197,94,0.35)' : '#22c55e',
-                color: '#fff',
-                border: 'none',
-                opacity: isExecuting || pendingCount === 0 ? 0.65 : 1,
-                transition: 'all 0.15s',
-                boxShadow: pendingCount > 0 && !isExecuting ? '0 4px 14px rgba(34,197,94,0.35)' : 'none',
+                background: 'transparent', border: 'none', color: subtle,
+                cursor: 'pointer', fontSize: '20px', lineHeight: 1,
+                padding: '4px 6px', borderRadius: '6px', transition: 'color 0.15s',
               }}
-            >
-              {isExecuting ? 'Executing…' : `Execute (${pendingCount})`}
-            </button>
+              onMouseEnter={e => (e.currentTarget.style.color = '#ef4444')}
+              onMouseLeave={e => (e.currentTarget.style.color = subtle)}
+            >×</button>
           </div>
         </div>
+
+        {/* ── Body (hidden when collapsed) ── */}
+        {!collapsed && (
+          <>
+            {/* Table */}
+            <div style={{ maxHeight: '340px', overflowY: 'auto' }}>
+              {items.length === 0 ? (
+                <div style={{ textAlign: 'center', padding: '48px 24px', color: subtle, fontSize: '14px' }}>
+                  <div style={{ fontSize: '36px', marginBottom: '10px', opacity: 0.3 }}>🧺</div>
+                  No orders in basket yet.
+                  <div style={{ fontSize: '12px', marginTop: '4px' }}>Click any option cell to add an order.</div>
+                </div>
+              ) : (
+                <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed' }}>
+                  <thead style={{ position: 'sticky', top: 0, zIndex: 1 }}>
+                    <tr style={{ background: headBg, height: '36px' }}>
+                      <th style={thStyle(COL.instrument)}>Instrument</th>
+                      <th style={{ ...thStyle(COL.bs), textAlign: 'center' }}>B/S</th>
+                      <th style={{ ...thStyle(COL.lots), textAlign: 'center' }}>Lots</th>
+                      <th style={{ ...thStyle(COL.strike), textAlign: 'right' }}>Strike</th>
+                      <th style={{ ...thStyle(COL.type), textAlign: 'center' }}>Order Type</th>
+                      <th style={{ ...thStyle(COL.status), textAlign: 'center' }}>Status</th>
+                      <th style={{ ...thStyle(COL.del), textAlign: 'center' }}></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((item, idx) => (
+                      <BasketTableRow
+                        key={item.id}
+                        item={item}
+                        isDark={isDark}
+                        onRemove={onRemove}
+                        onCloseOrder={onCloseOrder}
+                        isEven={idx % 2 === 0}
+                        rowHover={rowHover}
+                        border={border}
+                        text={text}
+                        subtle={subtle}
+                        COL={COL}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div style={{
+              padding: '12px 20px',
+              borderTop: `1px solid ${border}`,
+              background: headBg,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              flexShrink: 0,
+              gap: '10px',
+            }}>
+              <button
+                onClick={onClearAll}
+                disabled={isExecuting}
+                style={{
+                  padding: '8px 18px', borderRadius: '8px', fontWeight: '600', fontSize: '13px',
+                  cursor: isExecuting ? 'not-allowed' : 'pointer',
+                  background: 'transparent', color: subtle, border: `1px solid ${border}`,
+                  opacity: isExecuting ? 0.5 : 1, transition: 'all 0.15s',
+                }}
+                onMouseEnter={e => { if (!isExecuting) e.currentTarget.style.color = '#ef4444'; }}
+                onMouseLeave={e => { e.currentTarget.style.color = subtle; }}
+              >Clear all</button>
+
+              <button
+                onClick={onExecuteAll}
+                disabled={isExecuting || pendingCount === 0}
+                style={{
+                  padding: '8px 26px', borderRadius: '8px', fontWeight: '700', fontSize: '14px',
+                  cursor: isExecuting || pendingCount === 0 ? 'not-allowed' : 'pointer',
+                  background: isExecuting || pendingCount === 0 ? 'rgba(34,197,94,0.35)' : '#22c55e',
+                  color: '#fff', border: 'none',
+                  opacity: isExecuting || pendingCount === 0 ? 0.65 : 1,
+                  transition: 'all 0.15s',
+                  boxShadow: pendingCount > 0 && !isExecuting ? '0 4px 14px rgba(34,197,94,0.35)' : 'none',
+                }}
+              >
+                {isExecuting ? 'Executing…' : `Execute (${pendingCount})`}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </>
   );
@@ -414,6 +512,7 @@ interface RowProps {
   item: BasketOrderItem;
   isDark: boolean;
   onRemove: (id: string) => void;
+  onCloseOrder: (id: string) => void;
   isEven: boolean;
   rowHover: string;
   border: string;
@@ -422,7 +521,7 @@ interface RowProps {
   COL: Record<string, number>;
 }
 
-function BasketTableRow({ item, isDark, onRemove, isEven, border, text, subtle, COL }: RowProps) {
+function BasketTableRow({ item, isDark, onRemove, onCloseOrder, isEven, border, text, subtle, COL }: RowProps) {
   const [hovered, setHovered] = useState(false);
 
   const rowBg = hovered
@@ -436,12 +535,14 @@ function BasketTableRow({ item, isDark, onRemove, isEven, border, text, subtle, 
     EXECUTING: '#3b82f6',
     DONE:      '#22c55e',
     FAILED:    '#ef4444',
+    CLOSED:    '#6b7280',
   };
   const statusLabel: Record<BasketOrderItem['status'], string> = {
     PENDING:   'Pending',
     EXECUTING: 'Executing',
     DONE:      'Done',
     FAILED:    'Failed',
+    CLOSED:    'Closed',
   };
 
   const tdStyle = (w: number, align: React.CSSProperties['textAlign'] = 'left'): React.CSSProperties => ({
@@ -526,30 +627,53 @@ function BasketTableRow({ item, isDark, onRemove, isEven, border, text, subtle, 
         </span>
       </td>
 
-      {/* Delete */}
+      {/* Actions */}
       <td style={{ ...tdStyle(COL.del, 'center') }}>
-        {item.status === 'PENDING' && (
-          <button
-            onClick={() => onRemove(item.id)}
-            title="Remove"
-            style={{
-              background: 'transparent',
-              border: 'none',
-              color: subtle,
-              cursor: 'pointer',
-              fontSize: '15px',
-              lineHeight: 1,
-              padding: '2px 4px',
-              borderRadius: '4px',
-              transition: 'color 0.1s',
-            }}
-            onMouseEnter={e => (e.currentTarget.style.color = '#ef4444')}
-            onMouseLeave={e => (e.currentTarget.style.color = subtle)}
-          >×</button>
-        )}
-        {item.status === 'FAILED' && item.errorMsg && (
-          <span title={item.errorMsg} style={{ fontSize: '13px', cursor: 'help' }}>⚠️</span>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+          {item.status === 'PENDING' && (
+            <button
+              onClick={() => onRemove(item.id)}
+              title="Remove"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: subtle,
+                cursor: 'pointer',
+                fontSize: '15px',
+                lineHeight: 1,
+                padding: '2px 4px',
+                borderRadius: '4px',
+                transition: 'color 0.1s',
+              }}
+              onMouseEnter={e => (e.currentTarget.style.color = '#ef4444')}
+              onMouseLeave={e => (e.currentTarget.style.color = subtle)}
+            >×</button>
+          )}
+          {(item.status === 'DONE' || item.status === 'EXECUTING') && (
+            <button
+              onClick={() => onCloseOrder(item.id)}
+              title="Close order"
+              style={{
+                background: 'rgba(239,68,68,0.1)',
+                border: '1px solid rgba(239,68,68,0.3)',
+                color: '#ef4444',
+                cursor: 'pointer',
+                fontSize: '10px',
+                fontWeight: '700',
+                lineHeight: 1,
+                padding: '3px 6px',
+                borderRadius: '4px',
+                transition: 'all 0.1s',
+                whiteSpace: 'nowrap',
+              }}
+              onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.2)'; }}
+              onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.1)'; }}
+            >CLOSE</button>
+          )}
+          {item.status === 'FAILED' && item.errorMsg && (
+            <span title={item.errorMsg} style={{ fontSize: '13px', cursor: 'help' }}>⚠️</span>
+          )}
+        </div>
       </td>
     </tr>
   );
@@ -579,9 +703,14 @@ async function submitOrder(item: BasketOrderItem): Promise<void> {
   }
 }
 
-export function useBasketOrder(onOrdersExecuted?: (items: BasketOrderItem[]) => void) {
+export function useBasketOrder(
+  onOrdersExecuted?: (items: BasketOrderItem[], strategyIndex: number) => void,
+  strategyCount: number = 5
+) {
   const [basketItems, setBasketItems] = useState<BasketOrderItem[]>([]);
   const [showBasket, setShowBasket] = useState(false);
+  const [showDestinationModal, setShowDestinationModal] = useState(false);
+  const pendingExecuteItemsRef = useRef<BasketOrderItem[]>([]);
 
   const addToBasket = useCallback((item: Omit<BasketOrderItem, 'id' | 'status'>) => {
     setBasketItems(prev => [...prev, { ...item, id: uid(), status: 'PENDING' }]);
@@ -594,6 +723,10 @@ export function useBasketOrder(onOrdersExecuted?: (items: BasketOrderItem[]) => 
 
   const clearBasket = useCallback(() => {
     setBasketItems([]);
+  }, []);
+
+  const closeOrder = useCallback((id: string) => {
+    setBasketItems(prev => prev.map(i => i.id === id ? { ...i, status: 'CLOSED' as const } : i));
   }, []);
 
   // Place a single order immediately (not queued)
@@ -609,31 +742,50 @@ export function useBasketOrder(onOrdersExecuted?: (items: BasketOrderItem[]) => 
     }
   }, []);
 
-  // Execute all — mark DONE and send to MTMAnalyzer (no API call)
+  // Execute all — show destination modal first, then fire callback with chosen strategyIndex
   const executeAll = useCallback(() => {
     const pending = basketItems.filter(i => i.status === 'PENDING');
     if (pending.length === 0) return;
+    pendingExecuteItemsRef.current = pending;
+    setShowDestinationModal(true);
+  }, [basketItems]);
+
+  // Called when user picks a destination from the modal
+  const confirmExecute = useCallback((strategyIndex: number) => {
+    setShowDestinationModal(false);
+    const pending = pendingExecuteItemsRef.current;
+    if (pending.length === 0) return;
 
     const done: BasketOrderItem[] = pending.map(item => ({ ...item, status: 'DONE' as const }));
-
     setBasketItems(prev => prev.map(i => {
       const match = done.find(d => d.id === i.id);
       return match ?? i;
     }));
 
     if (onOrdersExecuted && done.length > 0) {
-      onOrdersExecuted(done);
+      onOrdersExecuted(done, strategyIndex);
     }
-  }, [basketItems, onOrdersExecuted]);
+    pendingExecuteItemsRef.current = [];
+  }, [onOrdersExecuted]);
+
+  const cancelExecute = useCallback(() => {
+    setShowDestinationModal(false);
+    pendingExecuteItemsRef.current = [];
+  }, []);
 
   return {
     basketItems,
     isExecuting: false,
     showBasket,
     setShowBasket,
+    showDestinationModal,
+    strategyCount,
+    confirmExecute,
+    cancelExecute,
     addToBasket,
     removeFromBasket,
     clearBasket,
+    closeOrder,
     placeDirectOrder,
     executeAll,
   };

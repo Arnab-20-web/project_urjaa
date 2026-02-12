@@ -3,10 +3,10 @@ import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-dat
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
-import MTMAnalyzer, { Position as MTMPosition } from './MTMAnalyzer';
+import MTMAnalyzer, { Position as MTMPosition, INITIAL_STRATEGY_COUNT } from './MTMAnalyzer';
 import MTMChart from './MTMChart';
 import { Panel, Group, Separator } from 'react-resizable-panels';
-import { BasketOrderPanel, useBasketOrder } from './BasketOrder';
+import { BasketOrderPanel, ExecuteDestinationModal, useBasketOrder } from './BasketOrder';
 
 // Helper function to get spot index key based on instrument
 const getSpotIndexKey = (instrumentKey: string): string => {
@@ -161,7 +161,23 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   const [showMTMAnalyzer, setShowMTMAnalyzer] = useState(false);
   const [showMTMChart, setShowMTMChart] = useState(false); // Track if MTMChart should be shown
   const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]); // Store positions from MTMAnalyzer
-  const [pendingMtmPositions, setPendingMtmPositions] = useState<MTMPosition[]>([]); // Positions waiting to be pushed into MTMAnalyzer
+  // Pending external positions for MTMAnalyzer — includes strategyIndex
+  const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
+  const [mtmStrategyCount, setMtmStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
+  const [mtmStrategyName, setMtmStrategyName] = useState<string>('Strategy 1');
+  // Pending direct-to-MTM order waiting for strategy destination selection
+  const [pendingMtmOrder, setPendingMtmOrder] = useState<{
+    instrument: string;
+    instrumentKey: string;
+    strike: number;
+    optionType: string;
+    expiry: string;
+    ltp: number;
+    lotSize: number;
+    totalQty: number;
+    transactionType: 'BUY' | 'SELL';
+  } | null>(null);
+  const [showMtmDestinationModal, setShowMtmDestinationModal] = useState(false);
   const [mtmOrderData, setMtmOrderData] = useState<{
     instrument: string;
     instrumentKey: string;
@@ -186,11 +202,16 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     isExecuting: isBasketExecuting,
     showBasket,
     setShowBasket,
+    showDestinationModal,
+    strategyCount: _strategyCount,
+    confirmExecute,
+    cancelExecute,
     addToBasket,
     removeFromBasket,
     clearBasket,
+    closeOrder: closeBasketOrder,
     executeAll: executeAllBasket,
-  } = useBasketOrder((executedItems) => {
+  } = useBasketOrder((executedItems, strategyIndex) => {
     const now = Date.now();
     const newPositions: MTMPosition[] = executedItems.map((item, i) => {
       // For MARKET orders price=0, fall back to live LTP from WebSocket
@@ -212,9 +233,9 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
         entryDateTime: now,
       };
     });
-    setPendingMtmPositions(newPositions);
+    setPendingExternal({ positions: newPositions, strategyIndex });
     setShowMTMAnalyzer(true);
-  });
+  }, mtmStrategyCount);
 
   // Instrument configuration state
   const [instruments, setInstruments] = useState<InstrumentConfig[]>([]);
@@ -1822,30 +1843,53 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     }
   }, [data1, data2, showOrderDialog, orderDialogData]);
 
-  // Handle Send to MTM action (BUY or SELL based on selectedTransactionType)
+  // Handle Send to MTM action — show destination modal to pick which strategy
   const handleSendToMTM = useCallback(() => {
     if (!orderDialogData || !selectedTransactionType) return;
 
-    console.log(`${selectedTransactionType} order to MTM:`, orderDialogData);
-
     const lotFactor = getLotSizeByName(orderDialogData.instrument);
-    setMtmOrderData({
+    setPendingMtmOrder({
       instrument: orderDialogData.instrument,
       instrumentKey: orderDialogData.instrumentKey,
       strike: orderDialogData.strike,
       optionType: orderDialogData.optionType,
       expiry: orderDialogData.expiry,
       ltp: orderDialogData.ltp,
-      defaultLotSize: dialogLotMultiplier,
-      defaultTotalQty: dialogLotMultiplier * lotFactor,
+      lotSize: dialogLotMultiplier,
+      totalQty: dialogLotMultiplier * lotFactor,
+      transactionType: selectedTransactionType,
     });
-
-    setShowMTMAnalyzer(true);
+    setShowMtmDestinationModal(true);
     setShowOrderDialog(false);
     setOrderDialogData(null);
     setSelectedTransactionType(null);
     setDialogLotMultiplier(1);
   }, [orderDialogData, dialogLotMultiplier, selectedTransactionType]);
+
+  // Confirm destination for direct-to-MTM order
+  const confirmMtmOrder = useCallback((strategyIndex: number) => {
+    if (!pendingMtmOrder) return;
+    setShowMtmDestinationModal(false);
+    const now = Date.now();
+    const position: MTMPosition = {
+      id: `${now}-${Math.random()}`,
+      instrument: pendingMtmOrder.instrument,
+      instrumentKey: pendingMtmOrder.instrumentKey,
+      strike: pendingMtmOrder.strike,
+      lotSize: pendingMtmOrder.lotSize,
+      totalQty: pendingMtmOrder.totalQty,
+      expiry: pendingMtmOrder.expiry,
+      optionType: pendingMtmOrder.optionType as 'CE' | 'PE',
+      transactionType: pendingMtmOrder.transactionType,
+      entryLTP: pendingMtmOrder.ltp,
+      currentLTP: pendingMtmOrder.ltp,
+      pnl: 0,
+      entryDateTime: now,
+    };
+    setPendingExternal({ positions: [position], strategyIndex });
+    setShowMTMAnalyzer(true);
+    setPendingMtmOrder(null);
+  }, [pendingMtmOrder]);
 
   // Handle Send to Basket action (BUY or SELL based on selectedTransactionType)
   const handleSendToBasket = useCallback(() => {
@@ -2239,85 +2283,97 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
             </div>
           )}
 
-          {/* MTM Analyzer Button - Compact */}
+          {/* MTM Analyzer Button */}
           <button
-            onClick={() => {
-              setShowMTMAnalyzer(!showMTMAnalyzer);
-            }}
+            onClick={() => setShowMTMAnalyzer(!showMTMAnalyzer)}
             style={{
-              padding: '6px 12px',
-              background: showMTMAnalyzer
-                ? 'linear-gradient(135deg, #10b981 0%, #059669 100%)'
-                : 'rgba(16, 185, 129, 0.12)',
-              border: `1px solid ${showMTMAnalyzer ? 'transparent' : 'rgba(16, 185, 129, 0.3)'}`,
-              borderRadius: '6px',
+              padding: '7px 14px',
+              background: showMTMAnalyzer ? '#059669' : 'transparent',
+              border: `1.5px solid ${showMTMAnalyzer ? '#059669' : 'rgba(16,185,129,0.45)'}`,
+              borderRadius: '7px',
               color: showMTMAnalyzer ? '#ffffff' : '#10b981',
               fontSize: '12px',
               fontWeight: '600',
+              letterSpacing: '0.3px',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
-              gap: '0.4rem',
+              gap: '6px',
               transition: 'all 0.15s ease',
-              boxShadow: showMTMAnalyzer ? '0 2px 8px rgba(16, 185, 129, 0.3)' : 'none'
+              boxShadow: showMTMAnalyzer ? '0 2px 10px rgba(5,150,105,0.35)' : 'none',
             }}
             onMouseEnter={(e) => {
               if (!showMTMAnalyzer) {
-                e.currentTarget.style.background = 'rgba(16, 185, 129, 0.2)';
+                e.currentTarget.style.background = 'rgba(16,185,129,0.1)';
+                e.currentTarget.style.borderColor = 'rgba(16,185,129,0.7)';
               }
             }}
             onMouseLeave={(e) => {
               if (!showMTMAnalyzer) {
-                e.currentTarget.style.background = 'rgba(16, 185, 129, 0.12)';
+                e.currentTarget.style.background = 'transparent';
+                e.currentTarget.style.borderColor = 'rgba(16,185,129,0.45)';
               }
             }}
           >
-            📊 MTM
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <rect x="1" y="7" width="2.5" height="6" rx="1" fill="currentColor" opacity="0.7"/>
+              <rect x="5.25" y="4" width="2.5" height="9" rx="1" fill="currentColor" opacity="0.85"/>
+              <rect x="9.5" y="1" width="2.5" height="12" rx="1" fill="currentColor"/>
+            </svg>
+            MTM
           </button>
 
           {/* Basket Order Button */}
           <button
             onClick={() => setShowBasket(!showBasket)}
             style={{
-              padding: '6px 12px',
-              background: showBasket
-                ? 'linear-gradient(135deg, #3b82f6 0%, #2563eb 100%)'
-                : 'rgba(59, 130, 246, 0.12)',
-              border: `1px solid ${showBasket ? 'transparent' : 'rgba(59, 130, 246, 0.3)'}`,
-              borderRadius: '6px',
+              padding: '7px 14px',
+              background: showBasket ? '#2563eb' : 'transparent',
+              border: `1.5px solid ${showBasket ? '#2563eb' : 'rgba(59,130,246,0.45)'}`,
+              borderRadius: '7px',
               color: showBasket ? '#ffffff' : '#3b82f6',
               fontSize: '12px',
               fontWeight: '600',
+              letterSpacing: '0.3px',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
-              gap: '0.4rem',
+              gap: '6px',
               transition: 'all 0.15s ease',
-              boxShadow: showBasket ? '0 2px 8px rgba(59, 130, 246, 0.3)' : 'none',
+              boxShadow: showBasket ? '0 2px 10px rgba(37,99,235,0.35)' : 'none',
               position: 'relative',
             }}
             onMouseEnter={(e) => {
               if (!showBasket) {
-                e.currentTarget.style.background = 'rgba(59, 130, 246, 0.2)';
+                e.currentTarget.style.background = 'rgba(59,130,246,0.1)';
+                e.currentTarget.style.borderColor = 'rgba(59,130,246,0.7)';
               }
             }}
             onMouseLeave={(e) => {
               if (!showBasket) {
-                e.currentTarget.style.background = 'rgba(59, 130, 246, 0.12)';
+                e.currentTarget.style.background = 'transparent';
+                e.currentTarget.style.borderColor = 'rgba(59,130,246,0.45)';
               }
             }}
           >
-            🧺 Basket
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+              <path d="M2 3.5h10l-1.2 5.5a1 1 0 01-.98.8H4.18a1 1 0 01-.98-.8L2 3.5z" stroke="currentColor" strokeWidth="1.3" fill="none" strokeLinejoin="round"/>
+              <path d="M1 2h1.5l.5 1.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+              <circle cx="5" cy="12" r="0.8" fill="currentColor"/>
+              <circle cx="9" cy="12" r="0.8" fill="currentColor"/>
+            </svg>
+            Basket
             {basketItems.filter(i => i.status === 'PENDING').length > 0 && (
               <span style={{
                 background: '#ef4444',
                 color: '#fff',
                 fontSize: '10px',
                 fontWeight: '700',
-                borderRadius: '10px',
-                padding: '1px 6px',
-                minWidth: '18px',
+                borderRadius: '9px',
+                padding: '1px 5px',
+                minWidth: '16px',
                 textAlign: 'center',
+                lineHeight: '14px',
               }}>
                 {basketItems.filter(i => i.status === 'PENDING').length}
               </span>
@@ -2565,6 +2621,26 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
             </div>
           </Panel>
 
+          {/* MTMAnalyzer — always mounted so toast notifications fire even when panel is hidden */}
+          {!showMTMAnalyzer && (
+            <div style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden', pointerEvents: 'none' }}>
+              <MTMAnalyzer
+                theme={theme}
+                isOpen={false}
+                onClose={() => setShowMTMAnalyzer(false)}
+                orderData={mtmOrderData}
+                embedded={true}
+                onOpenChart={() => setShowMTMChart(true)}
+                onPositionsChange={setMtmPositions}
+                onOrderProcessed={() => setMtmOrderData(null)}
+                externalPositions={pendingExternal}
+                onExternalPositionsConsumed={() => setPendingExternal(null)}
+                onStrategyCountChange={setMtmStrategyCount}
+                onStrategyNameChange={setMtmStrategyName}
+              />
+            </div>
+          )}
+
           {/* Resize Handle */}
           {showMTMAnalyzer && (
             <>
@@ -2604,8 +2680,10 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                           onOpenChart={() => setShowMTMChart(true)}
                           onPositionsChange={setMtmPositions}
                           onOrderProcessed={() => setMtmOrderData(null)}
-                          externalPositions={pendingMtmPositions.length > 0 ? pendingMtmPositions : undefined}
-                          onExternalPositionsConsumed={() => setPendingMtmPositions([])}
+                          externalPositions={pendingExternal}
+                          onExternalPositionsConsumed={() => setPendingExternal(null)}
+                          onStrategyCountChange={setMtmStrategyCount}
+                          onStrategyNameChange={setMtmStrategyName}
                         />
                       </div>
                     </Panel>
@@ -2667,7 +2745,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                             >
                               ✕ Close Chart
                             </button>
-                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} />
+                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} />
                           </div>
                         </Panel>
                       </>
@@ -3030,9 +3108,30 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
           isDark={theme === 'dark'}
           onClose={() => setShowBasket(false)}
           onRemove={removeFromBasket}
+          onCloseOrder={closeBasketOrder}
           onExecuteAll={executeAllBasket}
           onClearAll={clearBasket}
           isExecuting={isBasketExecuting}
+        />
+      )}
+
+      {/* Execute Destination Modal — shown when user clicks Execute in basket */}
+      {showDestinationModal && (
+        <ExecuteDestinationModal
+          isDark={theme === 'dark'}
+          strategyCount={mtmStrategyCount}
+          onSelect={confirmExecute}
+          onCancel={cancelExecute}
+        />
+      )}
+
+      {/* Execute Destination Modal — shown when user clicks Send to MTM from order dialog */}
+      {showMtmDestinationModal && (
+        <ExecuteDestinationModal
+          isDark={theme === 'dark'}
+          strategyCount={mtmStrategyCount}
+          onSelect={confirmMtmOrder}
+          onCancel={() => { setShowMtmDestinationModal(false); setPendingMtmOrder(null); }}
         />
       )}
 
