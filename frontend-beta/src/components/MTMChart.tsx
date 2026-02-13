@@ -18,10 +18,16 @@ interface Position {
   entryDateTime: number; // Timestamp in milliseconds when the position was entered
 }
 
+interface ExitEvent {
+  timestamp: number; // milliseconds
+  kind: 'target' | 'sl' | 'exit';
+}
+
 interface MTMChartProps {
   positions: Position[];
   theme?: 'light' | 'dark';
   strategyName?: string;
+  exitEvent?: ExitEvent;
 }
 
 // Helper: fetch candles for one instrument key (2 batches - current + previous day)
@@ -133,7 +139,7 @@ const INSTRUMENT_SPOT_KEY_MAP: Record<string, string> = {
 // Colors for spot index lines (one per instrument name)
 const SPOT_COLORS = ['#facc15', '#fb923c', '#a3e635', '#f0abfc', '#67e8f9'];
 
-export default function MTMChart({ positions, theme = 'dark', embedded = false, strategyName }: MTMChartProps & { embedded?: boolean }) {
+export default function MTMChart({ positions, theme = 'dark', embedded = false, strategyName, exitEvent }: MTMChartProps & { embedded?: boolean }) {
   const chartRef = useRef<ChartModalRef>(null);
   const strategyNameRef = useRef(strategyName);
   strategyNameRef.current = strategyName;
@@ -146,10 +152,14 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
   const [prevTimestamps, setPrevTimestamps] = useState<Map<string, number>>(new Map());
   const [isLoadingMoreCandles, setIsLoadingMoreCandles] = useState(false);
 
+  // Track which position IDs already have entry markers on the chart
+  const markedPositionIdsRef = useRef<Set<string>>(new Set());
+
   // Fetch and show MTM chart grouped by instrument
   const fetchAllPositionsChart = useCallback(async () => {
     setIsLoading(true);
     setChartOpened(true); // Mark that chart was opened by user
+    markedPositionIdsRef.current = new Set(positions.map(p => p.id)); // reset tracked markers
 
     try {
       const today = new Date();
@@ -259,7 +269,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
         const expiry = positions[0]?.expiry || '';
 
         // Prepare positions metadata for tooltip
-        const positionsMetadata = positions.map(pos => ({
+        const positionsMetadata = positions.map((pos, i) => ({
           id: pos.id,
           instrumentKey: pos.instrumentKey,
           strike: pos.strike,
@@ -271,10 +281,14 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
           entryDateTime: pos.entryDateTime,
           instrument: pos.instrument,
           chartMode: chartMode,
+          // Attach exit event only to first position in embedded mode; popup chart never shows exit markers
+          ...(i === 0 && embedded && exitEvent ? { exitEvent } : {}),
         }));
 
         chartRef.current?.updateDynamicSeries(dynamicSeries, strike, expiry, positionsMetadata);
-        chartRef.current?.show();
+        if (!embedded) {
+          chartRef.current?.show();
+        }
       } else {
         console.error('📊 No candle data found');
       }
@@ -283,7 +297,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
     } finally {
       setIsLoading(false);
     }
-  }, [positions, chartMode]);
+  }, [positions, chartMode, exitEvent]);
 
   // Infinite scroll — load more historical candles per instrument key
   const handleLoadMoreCandles = useCallback(async () => {
@@ -423,6 +437,16 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
   // Track if chart was manually opened at least once
   const [chartOpened, setChartOpened] = useState(false);
 
+  // In embedded mode, auto-load chart when positions are first added (or count changes)
+  const prevPositionCountRef = useRef(0);
+  useEffect(() => {
+    if (!embedded) return;
+    if (positions.length === 0) return;
+    if (positions.length === prevPositionCountRef.current && chartOpened) return;
+    prevPositionCountRef.current = positions.length;
+    fetchAllPositionsChart();
+  }, [positions.length, embedded]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Auto-refresh chart when mode changes (only if chart was manually opened before)
   useEffect(() => {
     // Only refresh if chart was previously opened by user
@@ -430,6 +454,57 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       fetchAllPositionsChart();
     }
   }, [chartMode]); // Only trigger when mode changes
+
+  // When new positions are added while chart is open, push their entry markers without reloading.
+  useEffect(() => {
+    if (!chartOpened) return;
+    const newPositions = positions.filter(p => !markedPositionIdsRef.current.has(p.id));
+    if (newPositions.length === 0) return;
+    newPositions.forEach(p => markedPositionIdsRef.current.add(p.id));
+    const metadata = newPositions.map(p => ({
+      id: p.id,
+      instrumentKey: p.instrumentKey,
+      strike: p.strike,
+      optionType: p.optionType,
+      transactionType: p.transactionType,
+      entryLTP: p.entryLTP,
+      lotSize: p.lotSize,
+      totalQty: p.totalQty || p.lotSize,
+      entryDateTime: p.entryDateTime,
+      instrument: p.instrument,
+      chartMode,
+    }));
+    chartRef.current?.addEntryMarkers(metadata);
+  }, [positions, chartOpened, chartMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Push exit marker when TP/SL fires.
+  // If the chart is already open, markers go on immediately (with retries until series are loaded).
+  // If the chart isn't open yet, auto-open it so the exit is visible.
+  const exitEventTimestamp = exitEvent?.timestamp ?? null;
+  const exitEventKind = exitEvent?.kind ?? null;
+  useEffect(() => {
+    if (!exitEventTimestamp || !exitEventKind) return;
+
+    // Popup (non-embedded) chart never shows exit markers — handled by embedded chart only
+    if (!embedded) return;
+
+    // For embedded mode: auto-load data if not yet loaded
+    if (!chartOpened && positions.length > 0) {
+      fetchAllPositionsChart();
+    }
+
+    // Retry placing the exit marker every 300ms until series are populated.
+    // Handles the race between fetchAllPositionsChart and series creation.
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const tryPlace = () => {
+      attempts++;
+      chartRef.current?.addExitMarker({ timestamp: exitEventTimestamp, kind: exitEventKind as 'target' | 'sl' | 'exit' });
+      if (attempts < 20) timer = setTimeout(tryPlace, 300);
+    };
+    timer = setTimeout(tryPlace, 0);
+    return () => clearTimeout(timer);
+  }, [exitEventTimestamp, exitEventKind]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const subtleTextColor = theme === 'light' ? '#6b7280' : '#9ca3af';
 

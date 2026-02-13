@@ -1,7 +1,15 @@
 ﻿import { useEffect, useRef, useState, useCallback, useMemo, startTransition } from 'react';
 import { Panel, Group as PanelGroup, Separator as PanelResizeHandle } from 'react-resizable-panels';
-import * as am5 from '@amcharts/amcharts5';
-import * as am5xy from '@amcharts/amcharts5/xy';
+import {
+  createChart,
+  LineSeries,
+  BaselineSeries,
+  HistogramSeries,
+  type IChartApi,
+  type ISeriesApi,
+  type Time,
+  type LogicalRange,
+} from 'lightweight-charts';
 
 
 // LineData shape used throughout (time: unix seconds, value: number)
@@ -50,17 +58,19 @@ interface TimeRange { from: number; to: number; }
 
 // ── Volume bar data point ──────────────────────────────────────────────────────
 interface VolBar {
-  date: number;    // ms
+  time: number;    // unix seconds
   value: number;
-  isGreen: boolean;
+  color: string;
 }
 
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  OIWithSpreadChart — single amCharts 5 root, two stacked Y-axes
-//  OI panel (70%) on top, Spread panel (30%) on bottom, shared X axis
+//  LWChart — lightweight-charts 5.1
+//  Pane 0 (top ~60%):    Call OI line + Put OI line  (+dotted vol lines if strike)
+//  Pane 1 (middle ~25%): Baseline spread (P−C)
+//  Pane 2 (bottom ~15%): Volume histogram (green/red by LTP direction)
 // ══════════════════════════════════════════════════════════════════════════════
-interface OIWithSpreadChartProps {
+interface LWChartProps {
   oiTitle: string;
   spreadTitle: string;
   callData: LineData[];
@@ -70,14 +80,15 @@ interface OIWithSpreadChartProps {
   callLabel: string;
   putLabel: string;
   spreadData: LineData[];
-  callVolData?: LineData[];   // dotted vol lines — shown only when strike is selected
+  callVolData?: LineData[];
   putVolData?: LineData[];
+  volumeBars: VolBar[];
   isDark: boolean;
   onRangeChange?: (range: TimeRange) => void;
   syncRange?: TimeRange | null;
 }
 
-function OIWithSpreadChart({
+function LWChart({
   oiTitle, spreadTitle,
   callData, putData,
   callColor, putColor,
@@ -85,456 +96,248 @@ function OIWithSpreadChart({
   spreadData,
   callVolData = [],
   putVolData  = [],
+  volumeBars,
   isDark,
   onRangeChange,
   syncRange,
-}: OIWithSpreadChartProps) {
-  const divRef        = useRef<HTMLDivElement>(null);
-  const rootRef       = useRef<am5.Root | null>(null);
-  const callSeriesRef = useRef<am5xy.LineSeries | null>(null);
-  const putSeriesRef  = useRef<am5xy.LineSeries | null>(null);
-  const spreadSerRef  = useRef<am5xy.SmoothedXLineSeries | null>(null);
-  const callVolRef    = useRef<am5xy.LineSeries | null>(null);
-  const putVolRef     = useRef<am5xy.LineSeries | null>(null);
-  const xAxisRef      = useRef<am5xy.GaplessDateAxis<am5xy.AxisRenderer> | null>(null);
-  const isSyncingRef       = useRef(false);
-  const onRangeChangeRef   = useRef(onRangeChange);
+}: LWChartProps) {
+  const divRef       = useRef<HTMLDivElement>(null);
+  const chartRef     = useRef<IChartApi | null>(null);
+  const callSerRef   = useRef<ISeriesApi<'Line'> | null>(null);
+  const putSerRef    = useRef<ISeriesApi<'Line'> | null>(null);
+  const callVolSerRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const putVolSerRef  = useRef<ISeriesApi<'Line'> | null>(null);
+  const spreadSerRef = useRef<ISeriesApi<'Baseline'> | null>(null);
+  const volSerRef    = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const isSyncingRef     = useRef(false);
+  const onRangeChangeRef = useRef(onRangeChange);
   useEffect(() => { onRangeChangeRef.current = onRangeChange; }, [onRangeChange]);
 
-  const bg         = isDark ? '#0a0a0a' : '#ffffff';
-  const textColor  = isDark ? '#e5e7eb' : '#111827';
-  // axis header: black bg + white text in dark; light grey bg + dark text in light
-  const hdrBg      = isDark ? '#000000' : '#f0f0f0';
-  const hdrText    = isDark ? '#ffffff' : '#111827';
-  const gridStroke = am5.color(isDark ? 0xffffff : 0x000000);
+  const bg       = isDark ? '#0a0a0a' : '#ffffff';
+  const textClr  = isDark ? '#9ca3af' : '#6b7280';
+  const gridClr  = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)';
+  const borderClr = isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.1)';
 
-  const C_POS      = 0xf43f5e;  // positive spread → red
-  const C_NEG      = 0x22c55e;  // negative spread → green
-  const C_CALL_VOL = 0x22c55e;  // call vol dotted line
-  const C_PUT_VOL  = 0xf97316;  // put vol dotted line
-
-  // ── Init chart once ─────────────────────────────────────────────────────────
+  // ── Init chart ──────────────────────────────────────────────────────────────
   useEffect(() => {
     if (!divRef.current) return;
 
-    const root = am5.Root.new(divRef.current);
-    rootRef.current = root;
-    root._logo?.dispose();
-    root.interfaceColors.set('text', am5.color(textColor));
+    const toIST = (ts: number) =>
+      new Date(ts * 1000).toLocaleTimeString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit', minute: '2-digit', hour12: false,
+      });
 
-    const chart = root.container.children.push(
-      am5xy.XYChart.new(root, {
-        wheelY: 'zoomX',
-        wheelX: 'none',
-        pinchZoomX: true,
-        panX: true,
-        panY: false,
-        layout: root.verticalLayout,
-        paddingTop: 4,
-        paddingBottom: 22,
-        paddingLeft: 58,
-        paddingRight: 8,
-      })
-    );
-
-    chart.plotContainer.set('background', am5.Rectangle.new(root, { fill: am5.color(bg), fillOpacity: 1 }));
-    root.container.set('background', am5.Rectangle.new(root, { fill: am5.color(bg), fillOpacity: 1 }));
-
-    // ── OI Y axis — left, top panel (70%) ─────────────────────────────────────
-    const yOIRenderer = am5xy.AxisRendererY.new(root, { pan: 'zoom', minGridDistance: 30 });
-    yOIRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 10, maxPosition: 0.98, centerY: am5.percent(100) });
-    yOIRenderer.grid.template.setAll({ stroke: gridStroke, strokeOpacity: 0.07 });
-    const yOI = chart.yAxes.push(
-      am5xy.ValueAxis.new(root, { renderer: yOIRenderer, height: am5.percent(70) })
-    );
-    const yOITooltip = am5.Tooltip.new(root, { themeTags: ['axis'] });
-    yOITooltip.get('background')?.setAll({ fillOpacity: 0.8 });
-    yOI.set('tooltip', yOITooltip);
-    // Header — black bg, white text
-    yOI.axisHeader.set('background', am5.Rectangle.new(root, { fill: am5.color(hdrBg), fillOpacity: 1 }));
-    yOI.axisHeader.children.push(am5.Label.new(root, {
-      text: oiTitle,
-      fontWeight: '600',
-      fontSize: 11,
-      fill: am5.color(hdrText),
-      paddingBottom: 4,
-      paddingTop: 4,
-    }));
-
-    // ── Vol Y axis — right side, top panel, synced to OI ──────────────────────
-    const yVolRenderer = am5xy.AxisRendererY.new(root, { opposite: true, minGridDistance: 30 });
-    yVolRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 9, maxPosition: 0.98, centerY: am5.percent(100) });
-    yVolRenderer.grid.template.setAll({ strokeOpacity: 0 });
-    const yVol = chart.yAxes.push(
-      am5xy.ValueAxis.new(root, { renderer: yVolRenderer, height: am5.percent(70), syncWithAxis: yOI })
-    );
-
-    // ── Spread Y axis — left, bottom panel (30%) ───────────────────────────────
-    const ySpreadRenderer = am5xy.AxisRendererY.new(root, { pan: 'zoom', minGridDistance: 25 });
-    ySpreadRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 10, maxPosition: 0.98, centerY: am5.percent(100) });
-    ySpreadRenderer.grid.template.setAll({ stroke: gridStroke, strokeOpacity: 0.07 });
-    const ySpread = chart.yAxes.push(
-      am5xy.ValueAxis.new(root, { renderer: ySpreadRenderer, height: am5.percent(30), layer: 5 })
-    );
-    const ySpreadTooltip = am5.Tooltip.new(root, { themeTags: ['axis'] });
-    ySpreadTooltip.get('background')?.setAll({ fillOpacity: 0.8 });
-    ySpread.set('tooltip', ySpreadTooltip);
-    ySpread.axisHeader.set('paddingTop', 8);
-    ySpread.axisHeader.set('background', am5.Rectangle.new(root, { fill: am5.color(hdrBg), fillOpacity: 1 }));
-    ySpread.axisHeader.children.push(am5.Label.new(root, {
-      text: spreadTitle,
-      fontWeight: '600',
-      fontSize: 11,
-      fill: am5.color(hdrText),
-      paddingBottom: 4,
-      paddingTop: 4,
-    }));
-
-    // Stack Y axes vertically
-    chart.leftAxesContainer.set('layout', root.verticalLayout);
-
-    // ── Shared X axis — GaplessDateAxis ────────────────────────────────────────
-    const xRenderer = am5xy.AxisRendererX.new(root, { minorGridEnabled: true, pan: 'zoom' });
-    xRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 10, minPosition: 0.01, maxPosition: 0.99 });
-    xRenderer.grid.template.setAll({ stroke: gridStroke, strokeOpacity: 0.07 });
-    const xAxis = chart.xAxes.push(
-      am5xy.GaplessDateAxis.new(root, {
-        baseInterval: { timeUnit: 'minute', count: 1 },
-        renderer: xRenderer,
-        groupData: false,
-      })
-    );
-    xAxis.set('tooltip', am5.Tooltip.new(root, { themeTags: ['axis'] }));
-    xAxisRef.current = xAxis;
-
-    // ── Call OI LineSeries ─────────────────────────────────────────────────────
-    const callTooltip = am5.Tooltip.new(root, {
-      labelText: `{name} [{valueX.formatDate("HH:mm")}]: {valueY}`,
-      pointerOrientation: 'horizontal',
+    const chart = createChart(divRef.current, {
+      layout: {
+        background: { color: bg },
+        textColor: textClr,
+        fontSize: 11,
+      },
+      grid: {
+        vertLines: { color: gridClr },
+        horzLines: { color: gridClr },
+      },
+      crosshair: { mode: 1 },
+      rightPriceScale: { borderColor: borderClr, visible: true },
+      localization: {
+        timeFormatter: (ts: number) =>
+          new Date(ts * 1000).toLocaleString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            day: '2-digit', month: 'short', year: 'numeric',
+            hour: '2-digit', minute: '2-digit', hour12: false,
+          }),
+      },
+      timeScale: {
+        borderColor: borderClr,
+        timeVisible: true,
+        secondsVisible: false,
+        rightOffset: 5,
+        tickMarkFormatter: (ts: number, tickMarkType: number) => {
+          const d = new Date(ts * 1000);
+          // tickMarkType 2 = new day
+          if (tickMarkType === 2) {
+            return d.toLocaleDateString('en-IN', {
+              timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short',
+            });
+          }
+          return toIST(ts);
+        },
+      },
+      handleScroll: true,
+      handleScale: true,
     });
-    callTooltip.get('background')?.setAll({ fillOpacity: 0.9 });
-    const callSeries = chart.series.push(
-      am5xy.LineSeries.new(root, {
-        xAxis, yAxis: yOI,
-        valueYField: 'value', valueXField: 'date',
-        stroke: am5.color(callColor),
-        name: callLabel,
-        tooltip: callTooltip,
-      })
-    );
-    callSeries.strokes.template.setAll({ strokeWidth: 2 });
-    callSeries.fills.template.setAll({ visible: false });
-    callSeriesRef.current = callSeries;
+    chartRef.current = chart;
 
-    // ── Put OI LineSeries ──────────────────────────────────────────────────────
-    const putTooltip = am5.Tooltip.new(root, {
-      labelText: `{name} [{valueX.formatDate("HH:mm")}]: {valueY}`,
-      pointerOrientation: 'horizontal',
-    });
-    putTooltip.get('background')?.setAll({ fillOpacity: 0.9 });
-    const putSeries = chart.series.push(
-      am5xy.LineSeries.new(root, {
-        xAxis, yAxis: yOI,
-        valueYField: 'value', valueXField: 'date',
-        stroke: am5.color(putColor),
-        name: putLabel,
-        tooltip: putTooltip,
-      })
-    );
-    putSeries.strokes.template.setAll({ strokeWidth: 2 });
-    putSeries.fills.template.setAll({ visible: false });
-    putSeriesRef.current = putSeries;
+    // ── Pane 0: Call OI line ──────────────────────────────────────────────────
+    const callSer = chart.addSeries(LineSeries, {
+      color: callColor,
+      lineWidth: 2,
+      title: callLabel,
+      priceScaleId: 'right',
+    }, 0);
+    callSer.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0.2 } });
+    callSerRef.current = callSer;
 
-    // ── Call Vol dotted LineSeries (right Y, same OI panel) ───────────────────
-    const callVolTooltip = am5.Tooltip.new(root, {
-      labelText: `Call Vol [{valueX.formatDate("HH:mm")}]: {valueY}`,
-      pointerOrientation: 'horizontal',
-    });
-    callVolTooltip.get('background')?.setAll({ fillOpacity: 0.9 });
-    const callVolSeries = chart.series.push(
-      am5xy.LineSeries.new(root, {
-        xAxis, yAxis: yVol,
-        valueYField: 'value', valueXField: 'date',
-        stroke: am5.color(C_CALL_VOL),
-        name: 'Call Vol',
-        tooltip: callVolTooltip,
-      })
-    );
-    callVolSeries.strokes.template.setAll({ strokeWidth: 1.5, strokeDasharray: [4, 3] });
-    callVolSeries.fills.template.setAll({ visible: false });
-    callVolRef.current = callVolSeries;
+    // ── Pane 0: Put OI line ───────────────────────────────────────────────────
+    const putSer = chart.addSeries(LineSeries, {
+      color: putColor,
+      lineWidth: 2,
+      title: putLabel,
+      priceScaleId: 'right',
+    }, 0);
+    putSerRef.current = putSer;
 
-    // ── Put Vol dotted LineSeries (right Y, same OI panel) ────────────────────
-    const putVolTooltip = am5.Tooltip.new(root, {
-      labelText: `Put Vol [{valueX.formatDate("HH:mm")}]: {valueY}`,
-      pointerOrientation: 'horizontal',
-    });
-    putVolTooltip.get('background')?.setAll({ fillOpacity: 0.9 });
-    const putVolSeries = chart.series.push(
-      am5xy.LineSeries.new(root, {
-        xAxis, yAxis: yVol,
-        valueYField: 'value', valueXField: 'date',
-        stroke: am5.color(C_PUT_VOL),
-        name: 'Put Vol',
-        tooltip: putVolTooltip,
-      })
-    );
-    putVolSeries.strokes.template.setAll({ strokeWidth: 1.5, strokeDasharray: [4, 3] });
-    putVolSeries.fills.template.setAll({ visible: false });
-    putVolRef.current = putVolSeries;
+    // ── Pane 0: Call Vol dotted (strike mode) — left scale ────────────────────
+    const callVolSer = chart.addSeries(LineSeries, {
+      color: '#22c55e',
+      lineWidth: 1,
+      lineStyle: 2,
+      title: 'Call Vol',
+      priceScaleId: 'left',
+      visible: false,
+    }, 0);
+    callVolSerRef.current = callVolSer;
 
-    // ── OI legend inside axis header (includes vol series) ────────────────────
-    const oiLegend = yOI.axisHeader.children.push(am5.Legend.new(root, { useDefaultMarker: true }));
-    oiLegend.labels.template.setAll({ fill: am5.color(hdrText), fontSize: 10 });
-    oiLegend.markers.template.setAll({ width: 10, height: 10 });
-    oiLegend.data.setAll([callSeries, putSeries, callVolSeries, putVolSeries]);
+    // ── Pane 0: Put Vol dotted (strike mode) — left scale ─────────────────────
+    const putVolSer = chart.addSeries(LineSeries, {
+      color: '#f97316',
+      lineWidth: 1,
+      lineStyle: 2,
+      title: 'Put Vol',
+      priceScaleId: 'left',
+      visible: false,
+    }, 0);
+    putVolSerRef.current = putVolSer;
 
-    // ── Spread SmoothedXLineSeries ─────────────────────────────────────────────
-    const spreadSeries = chart.series.push(
-      am5xy.SmoothedXLineSeries.new(root, {
-        xAxis, yAxis: ySpread,
-        valueYField: 'value', valueXField: 'date',
-        name: 'Spread',
-        tooltip: am5.Tooltip.new(root, {
-          labelText: '[{valueX.formatDate("HH:mm")}] Spread: {valueY}',
-          pointerOrientation: 'horizontal',
-        }),
-      })
-    );
-    spreadSeries.strokes.template.setAll({ strokeWidth: 2, stroke: am5.color(C_NEG) });
-    spreadSeries.fills.template.setAll({ fillOpacity: 0.3, visible: true, fill: am5.color(C_NEG) });
+    // ── Pane 1: Baseline spread ───────────────────────────────────────────────
+    const spreadSer = chart.addSeries(BaselineSeries, {
+      baseValue: { type: 'price', price: 0 },
+      topLineColor:    '#22c55e',
+      topFillColor1:   'rgba(34,197,94,0.3)',
+      topFillColor2:   'rgba(34,197,94,0.05)',
+      bottomLineColor: '#f43f5e',
+      bottomFillColor1: 'rgba(244,63,94,0.05)',
+      bottomFillColor2: 'rgba(244,63,94,0.3)',
+      lineWidth: 2,
+      title: spreadTitle,
+      priceScaleId: 'right',
+    }, 1);
+    spreadSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
+    spreadSerRef.current = spreadSer;
 
-    // Below-zero range → red
-    const rangeDataItem = ySpread.makeDataItem({ value: -Number.MAX_VALUE / 2, endValue: 0 });
-    const range = spreadSeries.createAxisRange(rangeDataItem);
-    range.strokes?.template.setAll({ stroke: am5.color(C_POS), strokeWidth: 2 });
-    range.fills?.template.setAll({ fill: am5.color(C_POS), fillOpacity: 0.3, visible: true });
+    // ── Pane 2: Volume histogram ──────────────────────────────────────────────
+    const volSer = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'right',
+      title: 'Volume',
+    }, 2);
+    volSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0 } });
+    volSerRef.current = volSer;
 
-    spreadSerRef.current = spreadSeries;
-
-    // ── Cursor ─────────────────────────────────────────────────────────────────
-    chart.set('cursor', am5xy.XYCursor.new(root, { behavior: 'none', xAxis }));
-
-    // ── Broadcast range to parent ──────────────────────────────────────────────
-    xAxis.on('start', () => {
-      if (isSyncingRef.current) return;
-      const fullMin = xAxis.getPrivate('min' as any) as number | undefined;
-      const fullMax = xAxis.getPrivate('max' as any) as number | undefined;
-      if (fullMin == null || fullMax == null || fullMax === fullMin) return;
-      const s = xAxis.get('start') ?? 0;
-      const e = xAxis.get('end') ?? 1;
-      const span = fullMax - fullMin;
-      onRangeChangeRef.current?.({ from: (fullMin + s * span) / 1000, to: (fullMin + e * span) / 1000 });
+    // ── Range change broadcast ────────────────────────────────────────────────
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range: LogicalRange | null) => {
+      if (isSyncingRef.current || !range) return;
+      // Convert logical range to time range via barsInLogicalRange
+      const from = chart.timeScale().coordinateToTime(
+        chart.timeScale().logicalToCoordinate(range.from) ?? 0
+      );
+      const to = chart.timeScale().coordinateToTime(
+        chart.timeScale().logicalToCoordinate(range.to) ?? 0
+      );
+      if (from != null && to != null) {
+        onRangeChangeRef.current?.({ from: from as number, to: to as number });
+      }
     });
 
-    // ── Broadcast after initial data load ─────────────────────────────────────
-    xAxis.events.on('datavalidated', () => {
-      if (isSyncingRef.current) return;
-      const fullMin = xAxis.getPrivate('min' as any) as number | undefined;
-      const fullMax = xAxis.getPrivate('max' as any) as number | undefined;
-      if (fullMin == null || fullMax == null || fullMax === fullMin) return;
-      const s = xAxis.get('start') ?? 0;
-      const e = xAxis.get('end') ?? 1;
-      const span = fullMax - fullMin;
-      onRangeChangeRef.current?.({ from: (fullMin + s * span) / 1000, to: (fullMin + e * span) / 1000 });
+    const ro = new ResizeObserver(() => {
+      if (divRef.current) {
+        chart.resize(divRef.current.clientWidth, divRef.current.clientHeight);
+      }
     });
+    if (divRef.current) ro.observe(divRef.current);
 
     return () => {
-      root.dispose();
-      rootRef.current = null;
-      callSeriesRef.current = null;
-      putSeriesRef.current = null;
+      ro.disconnect();
+      chart.remove();
+      chartRef.current = null;
+      callSerRef.current = null;
+      putSerRef.current = null;
+      callVolSerRef.current = null;
+      putVolSerRef.current = null;
       spreadSerRef.current = null;
-      callVolRef.current = null;
-      putVolRef.current = null;
-      xAxisRef.current = null;
+      volSerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDark]);
 
   // ── Push OI data ──────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!callSeriesRef.current || !putSeriesRef.current) return;
-    const toAm = (arr: LineData[]) => arr.map(d => ({ date: (d.time as number) * 1000, value: d.value as number }));
-    if (callData.length > 0) callSeriesRef.current.data.setAll(toAm(callData));
-    if (putData.length > 0)  putSeriesRef.current.data.setAll(toAm(putData));
+    if (!callSerRef.current || !putSerRef.current) return;
+    const toD = (arr: LineData[]) => arr.map(d => ({ time: d.time as Time, value: d.value as number }));
+    if (callData.length > 0) callSerRef.current.setData(toD(callData));
+    if (putData.length > 0)  putSerRef.current.setData(toD(putData));
   }, [callData, putData]);
 
   // ── Push Spread data ──────────────────────────────────────────────────────────
   useEffect(() => {
     if (!spreadSerRef.current || spreadData.length === 0) return;
-    spreadSerRef.current.data.setAll(spreadData.map(d => ({ date: (d.time as number) * 1000, value: d.value as number })));
+    spreadSerRef.current.setData(spreadData.map(d => ({ time: d.time as Time, value: d.value as number })));
   }, [spreadData]);
 
-  // ── Push Vol dotted lines (only populated when strike is selected) ────────────
+  // ── Push Vol dotted lines (strike mode only) ──────────────────────────────────
   useEffect(() => {
-    if (!callVolRef.current || !putVolRef.current) return;
-    const toAm = (arr: LineData[]) => arr.map(d => ({ date: (d.time as number) * 1000, value: d.value as number }));
-    callVolRef.current.data.setAll(callVolData.length > 0 ? toAm(callVolData) : []);
-    putVolRef.current.data.setAll(putVolData.length  > 0 ? toAm(putVolData)  : []);
+    if (!callVolSerRef.current || !putVolSerRef.current) return;
+    const toD = (arr: LineData[]) => arr.map(d => ({ time: d.time as Time, value: d.value as number }));
+    const hasCall = callVolData.length > 0;
+    const hasPut  = putVolData.length  > 0;
+    callVolSerRef.current.applyOptions({ visible: hasCall });
+    putVolSerRef.current.applyOptions({ visible: hasPut });
+    if (hasCall) callVolSerRef.current.setData(toD(callVolData));
+    if (hasPut)  putVolSerRef.current.setData(toD(putVolData));
+
+    // Strike mode: also drive the volume histogram from strike call+put vol
+    if (!volSerRef.current) return;
+    if (!hasCall && !hasPut) {
+      volSerRef.current.setData([]);  // clear when strike is deselected
+      return;
+    }
+    if (hasCall || hasPut) {
+      const callMap = new Map<number, number>();
+      const putMap  = new Map<number, number>();
+      callVolData.forEach(d => callMap.set(d.time as number, d.value as number));
+      putVolData.forEach(d  => putMap.set(d.time as number, d.value as number));
+      const allTs = Array.from(new Set([...callMap.keys(), ...putMap.keys()])).sort((a, b) => a - b);
+      volSerRef.current.setData(
+        allTs.map(ts => ({
+          time: ts as Time,
+          value: (callMap.get(ts) ?? 0) + (putMap.get(ts) ?? 0),
+          color: '#818cf8',  // indigo — neutral since we have no LTP for strike vol
+        }))
+      );
+    }
   }, [callVolData, putVolData]);
+
+  // ── Push Volume histogram (aggregate mode — no strike selected) ───────────────
+  useEffect(() => {
+    if (!volSerRef.current || volumeBars.length === 0) return;
+    // Only update when not in strike mode (callVolData/putVolData empty)
+    if (callVolData.length > 0 || putVolData.length > 0) return;
+    volSerRef.current.setData(volumeBars.map(b => ({ time: b.time as Time, value: b.value, color: b.color })));
+  }, [volumeBars, callVolData, putVolData]);
 
   // ── Apply incoming syncRange ──────────────────────────────────────────────────
   useEffect(() => {
-    const xAxis = xAxisRef.current;
-    if (!xAxis || !syncRange) return;
-    const fullMin = xAxis.getPrivate('min' as any) as number | undefined;
-    const fullMax = xAxis.getPrivate('max' as any) as number | undefined;
-    if (fullMin == null || fullMax == null || fullMax === fullMin) return;
-    const span = fullMax - fullMin;
+    if (!chartRef.current || !syncRange) return;
     isSyncingRef.current = true;
-    xAxis.zoom((syncRange.from * 1000 - fullMin) / span, (syncRange.to * 1000 - fullMin) / span);
+    chartRef.current.timeScale().setVisibleRange({ from: syncRange.from as Time, to: syncRange.to as Time });
     setTimeout(() => { isSyncingRef.current = false; }, 300);
   }, [syncRange]);
 
   return (
-    <div style={{ width: '100%', height: '100%', background: bg, borderRadius: '8px', overflow: 'visible', position: 'relative' }}>
-      <div ref={divRef} style={{ width: '100%', height: '100%', overflow: 'visible' }} />
-    </div>
-  );
-}
-
-// ══════════════════════════════════════════════════════════════════════════════
-//  VolumePanel — amCharts 5, ColumnSeries, green if LTP rose, red if fell
-// ══════════════════════════════════════════════════════════════════════════════
-interface VolumePanelProps {
-  title: string;
-  data: VolBar[];           // pre-coloured bars
-  isDark: boolean;
-  onRangeChange?: (range: TimeRange) => void;
-  syncRange?: TimeRange | null;
-}
-
-function VolumePanel({ title, data, isDark, onRangeChange, syncRange }: VolumePanelProps) {
-  const divRef    = useRef<HTMLDivElement>(null);
-  const rootRef   = useRef<am5.Root | null>(null);
-  const seriesRef = useRef<am5xy.ColumnSeries | null>(null);
-  const xAxisRef  = useRef<am5xy.GaplessDateAxis<am5xy.AxisRenderer> | null>(null);
-  const isSyncingRef     = useRef(false);
-  const onRangeChangeRef = useRef(onRangeChange);
-  useEffect(() => { onRangeChangeRef.current = onRangeChange; }, [onRangeChange]);
-
-  const bg        = isDark ? '#0a0a0a' : '#ffffff';
-  const textColor = isDark ? '#e5e7eb' : '#111827';
-
-  useEffect(() => {
-    if (!divRef.current) return;
-
-    const root = am5.Root.new(divRef.current);
-    rootRef.current = root;
-    root._logo?.dispose();
-    root.interfaceColors.set('text', am5.color(textColor));
-
-    const chart = root.container.children.push(
-      am5xy.XYChart.new(root, {
-        wheelY: 'zoomX',
-        wheelX: 'none',
-        pinchZoomX: true,
-        panX: true,
-        panY: false,
-        layout: root.verticalLayout,
-        paddingTop: 4,
-        paddingBottom: 4,
-        paddingLeft: 4,
-        paddingRight: 8,
-      })
-    );
-
-    chart.plotContainer.set('background', am5.Rectangle.new(root, { fill: am5.color(bg), fillOpacity: 1 }));
-    root.container.set('background', am5.Rectangle.new(root, { fill: am5.color(bg), fillOpacity: 1 }));
-    chart.plotContainer.set('maskContent', false);
-
-    // Y axis — minimal labels
-    const yRenderer = am5xy.AxisRendererY.new(root, { minGridDistance: 25 });
-    yRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 9 });
-    yRenderer.grid.template.setAll({ stroke: am5.color(isDark ? 0xffffff : 0x000000), strokeOpacity: 0.05 });
-    const yAxis = chart.yAxes.push(am5xy.ValueAxis.new(root, { renderer: yRenderer, min: 0 }));
-
-    // X axis — GaplessDateAxis, same base interval
-    const xRenderer = am5xy.AxisRendererX.new(root, { minorGridEnabled: true });
-    xRenderer.labels.template.setAll({ fill: am5.color(textColor), fontSize: 9 });
-    xRenderer.grid.template.setAll({ stroke: am5.color(isDark ? 0xffffff : 0x000000), strokeOpacity: 0.05 });
-    const xAxis = chart.xAxes.push(
-      am5xy.GaplessDateAxis.new(root, {
-        baseInterval: { timeUnit: 'minute', count: 1 },
-        renderer: xRenderer,
-        groupData: false,
-      })
-    );
-    xAxisRef.current = xAxis;
-
-    // ColumnSeries — colour driven by data field
-    const series = chart.series.push(
-      am5xy.ColumnSeries.new(root, {
-        xAxis,
-        yAxis,
-        valueYField: 'value',
-        valueXField: 'date',
-        tooltip: am5.Tooltip.new(root, {
-          labelText: 'Vol: {valueY}',
-        }),
-      })
-    );
-
-    // Template: read `isGreen` from the data item
-    series.columns.template.setAll({ width: am5.percent(80), strokeOpacity: 0 });
-    series.columns.template.adapters.add('fill', (_fill, target) => {
-      const di = target.dataItem as any;
-      if (!di) return am5.color(0x22c55e);
-      return di.dataContext?.isGreen ? am5.color(0x22c55e) : am5.color(0xf43f5e);
-    });
-    series.columns.template.adapters.add('stroke', (_stroke, target) => {
-      const di = target.dataItem as any;
-      if (!di) return am5.color(0x22c55e);
-      return di.dataContext?.isGreen ? am5.color(0x22c55e) : am5.color(0xf43f5e);
-    });
-
-    seriesRef.current = series;
-
-    chart.set('cursor', am5xy.XYCursor.new(root, { behavior: 'none', xAxis }));
-
-    xAxis.on('start', () => {
-      if (isSyncingRef.current) return;
-      const fullMin = xAxis.getPrivate('min' as any) as number | undefined;
-      const fullMax = xAxis.getPrivate('max' as any) as number | undefined;
-      if (fullMin == null || fullMax == null || fullMax === fullMin) return;
-      const s = xAxis.get('start') ?? 0;
-      const e = xAxis.get('end') ?? 1;
-      const span = fullMax - fullMin;
-      onRangeChangeRef.current?.({ from: (fullMin + s * span) / 1000, to: (fullMin + e * span) / 1000 });
-    });
-
-    return () => { root.dispose(); rootRef.current = null; seriesRef.current = null; xAxisRef.current = null; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDark]);
-
-  // Push data
-  useEffect(() => {
-    if (!seriesRef.current || data.length === 0) return;
-    seriesRef.current.data.setAll(data);
-  }, [data]);
-
-  // Apply sync
-  useEffect(() => {
-    const xAxis = xAxisRef.current;
-    if (!xAxis || !syncRange) return;
-    const fullMin = xAxis.getPrivate('min' as any) as number | undefined;
-    const fullMax = xAxis.getPrivate('max' as any) as number | undefined;
-    if (fullMin == null || fullMax == null || fullMax === fullMin) return;
-    const span = fullMax - fullMin;
-    isSyncingRef.current = true;
-    xAxis.zoom((syncRange.from * 1000 - fullMin) / span, (syncRange.to * 1000 - fullMin) / span);
-    setTimeout(() => { isSyncingRef.current = false; }, 300);
-  }, [syncRange]);
-
-  return (
-    <div style={{ position: 'relative', width: '100%', height: '100%', background: bg, borderRadius: '8px' }}>
-      <div style={{
-        position: 'absolute', top: 4, left: 10, zIndex: 10,
-        fontSize: '10px', fontWeight: '600', color: textColor, pointerEvents: 'none', opacity: 0.7,
-      }}>
-        {title}
-      </div>
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      {/* Pane title overlays */}
+      <div style={{ position: 'absolute', top: 4, left: 60, zIndex: 10, fontSize: '10px', fontWeight: '600', color: textClr, pointerEvents: 'none' }}>{oiTitle}</div>
       <div ref={divRef} style={{ width: '100%', height: '100%' }} />
     </div>
   );
@@ -984,7 +787,7 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
             if (prevLtp != null) isGreen = ltp >= prevLtp;
           }
         }
-        return { date: ts * 1000, value: vol, isGreen };
+        return { time: ts, value: vol, color: isGreen ? '#22c55e' : '#f43f5e' };
       });
       setVolumeBars(bars);
 
@@ -1067,46 +870,26 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
           </>
         )}
       </div>
-      {/* ── Charts area ── */}
+      {/* ── Chart (OI + Spread + Volume all in one LWChart) ── */}
       <div style={{ flex: 1, minHeight: 0 }}>
-        <PanelGroup orientation="vertical" style={{ height: '100%' }}>
-          {/* ── OI + Spread combined (top, 85%) ── */}
-          <Panel defaultSize={85} minSize={50}>
-            <OIWithSpreadChart
-              key={activeChartKey}
-              oiTitle={activeOiTitle}
-              spreadTitle={activeSpreadTitle}
-              callData={activeOiCallData}
-              putData={activeOiPutData}
-              callColor={oiCallColor}
-              putColor={oiPutColor}
-              callLabel={oiCallLabel}
-              putLabel={oiPutLabel}
-              spreadData={activeSpreadData}
-              callVolData={selectedStrike !== null ? strikeData.callVol : []}
-              putVolData={selectedStrike  !== null ? strikeData.putVol  : []}
-              isDark={isDark}
-              onRangeChange={makeColRangeHandler(col, activeChartKey)}
-              syncRange={syncSource.current !== activeChartKey ? syncRange : null}
-            />
-          </Panel>
-          <PanelResizeHandle style={{ height: '4px', background: 'transparent', cursor: 'row-resize', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div style={{ width: '30px', height: '2px', borderRadius: '2px', background: resizeHandle }} />
-          </PanelResizeHandle>
-          {/* ── Volume panel (bottom, 15%) ── */}
-          <Panel defaultSize={15} minSize={8}>
-            <div style={{ height: '100%', border: `1px solid ${border}`, borderRadius: '8px' }}>
-              <VolumePanel
-                key={chartKey + '-vol'}
-                title="Volume"
-                data={volumeBars}
-                isDark={isDark}
-                onRangeChange={makeColRangeHandler(col, chartKey + '-vol')}
-                syncRange={syncSource.current !== chartKey + '-vol' ? syncRange : null}
-              />
-            </div>
-          </Panel>
-        </PanelGroup>
+        <LWChart
+          key={activeChartKey}
+          oiTitle={activeOiTitle}
+          spreadTitle={activeSpreadTitle}
+          callData={activeOiCallData}
+          putData={activeOiPutData}
+          callColor={oiCallColor}
+          putColor={oiPutColor}
+          callLabel={oiCallLabel}
+          putLabel={oiPutLabel}
+          spreadData={activeSpreadData}
+          callVolData={selectedStrike !== null ? strikeData.callVol : []}
+          putVolData={selectedStrike  !== null ? strikeData.putVol  : []}
+          volumeBars={selectedStrike === null ? volumeBars : []}
+          isDark={isDark}
+          onRangeChange={makeColRangeHandler(col, activeChartKey)}
+          syncRange={syncSource.current !== activeChartKey ? syncRange : null}
+        />
       </div>
     </div>
     );

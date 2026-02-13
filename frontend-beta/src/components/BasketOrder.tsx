@@ -85,6 +85,9 @@ export interface BasketOrderItem {
   orderType: 'MARKET' | 'LIMIT';
   status: 'PENDING' | 'EXECUTING' | 'DONE' | 'FAILED' | 'CLOSED';
   errorMsg?: string;
+  // Optional overrides carried from historical entry dialog
+  entryDateTime?: number;   // historical timestamp override (ms)
+  entrySpotPrice?: number;  // historical spot price at entry time
 }
 
 export interface OrderDialogInfo {

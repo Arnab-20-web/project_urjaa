@@ -152,6 +152,11 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   const [showOrderDialog, setShowOrderDialog] = useState(false);
   const [dialogLotMultiplier, setDialogLotMultiplier] = useState<number>(1);
   const [selectedTransactionType, setSelectedTransactionType] = useState<'BUY' | 'SELL' | null>(null);
+  // Historical entry override
+  const [dialogHistorical, setDialogHistorical] = useState(false);
+  const [dialogHistDate, setDialogHistDate] = useState('');
+  const [dialogHistTime, setDialogHistTime] = useState('');
+  const [dialogHistLtp, setDialogHistLtp] = useState<string>('');
   const [orderDialogData, setOrderDialogData] = useState<{
     instrument: string;
     instrumentKey: string;
@@ -182,6 +187,9 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     lotSize: number;
     totalQty: number;
     transactionType: 'BUY' | 'SELL';
+    entryDateTime?: number;   // historical override
+    histLtp?: number;         // historical LTP override
+    histSpotPrice?: number;   // historical spot price at entry time
   } | null>(null);
   const [showMtmDestinationModal, setShowMtmDestinationModal] = useState(false);
   const [mtmOrderData, setMtmOrderData] = useState<{
@@ -219,28 +227,114 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     executeAll: executeAllBasket,
   } = useBasketOrder((executedItems, strategyIndex) => {
     const now = Date.now();
-    const newPositions: MTMPosition[] = executedItems.map((item, i) => {
-      // For MARKET orders price=0, fall back to live LTP from WebSocket
-      const liveLTP = marketData.get(item.instrumentKey)?.ltp ?? 0;
-      const entryLTP = item.price > 0 ? item.price : liveLTP;
-      return {
-        id: `${now}-${i}-${Math.random()}`,
-        instrument: item.instrument,
-        instrumentKey: item.instrumentKey,
-        strike: item.strike,
-        lotSize: item.lots,
-        totalQty: item.lots * item.lotSize,
-        expiry: item.expiry,
-        optionType: item.optionType,
-        transactionType: item.transactionType,
-        entryLTP,
-        currentLTP: entryLTP,
-        pnl: 0,
-        entryDateTime: now,
-      };
-    });
-    setPendingExternal({ positions: newPositions, strategyIndex });
-    setShowMTMAnalyzer(true);
+
+    // Helper: build positions from live store data (always works, no async needed)
+    const buildPositionsFromStore = () => {
+      const storeData = useMarketDataStore.getState().marketData;
+      return executedItems.map((item, i) => {
+        const liveLTP = storeData.get(item.instrumentKey)?.ltp ?? 0;
+        const entryLTP = item.price > 0 ? item.price : liveLTP;
+        const spotKey = getSpotIndexKey(
+          selectedInstruments.find(inst =>
+            getDisplayName(inst.instrumentKey) === item.instrument
+          )?.instrumentKey ?? selectedInstruments[0]?.instrumentKey ?? ''
+        );
+        const entrySpotPrice = spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined;
+        return {
+          id: `${now}-${i}-${Math.random()}`,
+          instrument: item.instrument,
+          instrumentKey: item.instrumentKey,
+          strike: item.strike,
+          lotSize: item.lots,
+          totalQty: item.lots * item.lotSize,
+          expiry: item.expiry,
+          optionType: item.optionType,
+          transactionType: item.transactionType,
+          entryLTP,
+          currentLTP: entryLTP,
+          pnl: 0,
+          entryDateTime: now,
+          entrySpotPrice,
+        } as MTMPosition;
+      });
+    };
+
+    // Helper: fetch closest 1-min candle close price at a given timestamp
+    const fetchCandleClose = async (instrumentKey: string, atMs: number): Promise<number | undefined> => {
+      try {
+        const url = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${atMs}&limit=5`;
+        const res = await fetch(url);
+        const data = await res.json();
+        const candles: any[][] = data.data?.data?.candles || data.data?.candles || [];
+        if (candles.length === 0) return undefined;
+        const targetSec = Math.floor(atMs / 1000);
+        let closest = candles[0];
+        let minDiff = Math.abs(Math.floor(candles[0][0] / 1000) - targetSec);
+        candles.forEach(c => {
+          const diff = Math.abs(Math.floor(c[0] / 1000) - targetSec);
+          if (diff < minDiff) { minDiff = diff; closest = c; }
+        });
+        return closest[4]; // close price
+      } catch {
+        return undefined;
+      }
+    };
+
+    (async () => {
+      try {
+        const storeData = useMarketDataStore.getState().marketData;
+        // For each item, fetch option LTP (if price=0) and spot price in parallel
+        const results = await Promise.all(
+          executedItems.map(async (item) => {
+            // If historical overrides are already set on the item (from handleSendToBasket), use them directly
+            if (item.price > 0 && item.entrySpotPrice !== undefined) {
+              return { item, entryLTP: item.price, entrySpotPrice: item.entrySpotPrice, entryDateTime: item.entryDateTime };
+            }
+
+            const liveLTP = storeData.get(item.instrumentKey)?.ltp ?? 0;
+            const needsLtp = item.price === 0;
+            const spotKey = getSpotIndexKey(
+              selectedInstruments.find(inst =>
+                getDisplayName(inst.instrumentKey) === item.instrument
+              )?.instrumentKey ?? selectedInstruments[0]?.instrumentKey ?? ''
+            );
+            const atMs = item.entryDateTime ?? now;
+            const [fetchedLtp, fetchedSpot] = await Promise.all([
+              needsLtp ? fetchCandleClose(item.instrumentKey, atMs) : Promise.resolve(undefined),
+              (spotKey && !item.entrySpotPrice) ? fetchCandleClose(spotKey, atMs) : Promise.resolve(undefined),
+            ]);
+            const entryLTP = item.price > 0 ? item.price : (fetchedLtp ?? liveLTP);
+            const entrySpotPrice = item.entrySpotPrice ?? fetchedSpot ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+            return { item, entryLTP, entrySpotPrice, entryDateTime: item.entryDateTime };
+          })
+        );
+
+        const newPositions: MTMPosition[] = results.map(({ item, entryLTP, entrySpotPrice, entryDateTime }, i) => ({
+          id: `${now}-${i}-${Math.random()}`,
+          instrument: item.instrument,
+          instrumentKey: item.instrumentKey,
+          strike: item.strike,
+          lotSize: item.lots,
+          totalQty: item.lots * item.lotSize,
+          expiry: item.expiry,
+          optionType: item.optionType,
+          transactionType: item.transactionType,
+          entryLTP,
+          currentLTP: entryLTP,
+          pnl: 0,
+          entryDateTime: entryDateTime ?? now,
+          entrySpotPrice,
+        }));
+
+        setPendingExternal({ positions: newPositions, strategyIndex });
+        setShowMTMAnalyzer(true);
+      } catch {
+        // Candle fetch failed — fall back to live store data so positions always get created
+        const fallbackPositions = buildPositionsFromStore();
+        setPendingExternal({ positions: fallbackPositions, strategyIndex });
+        setShowMTMAnalyzer(true);
+      }
+    })();
   }, mtmStrategyCount);
 
   // Instrument configuration state
@@ -1840,10 +1934,57 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   }, [data1, data2, showOrderDialog, orderDialogData]);
 
   // Handle Send to MTM action — show destination modal to pick which strategy
-  const handleSendToMTM = useCallback(() => {
+  const handleSendToMTM = useCallback(async () => {
     if (!orderDialogData || !selectedTransactionType) return;
 
     const lotFactor = getLotSizeByName(orderDialogData.instrument);
+    // Resolve historical overrides
+    const histDateTime = (dialogHistorical && dialogHistDate && dialogHistTime)
+      ? new Date(`${dialogHistDate}T${dialogHistTime}`).getTime()
+      : undefined;
+    // If user typed a manual LTP use it; otherwise we'll auto-fetch below
+    let histLtpVal = (dialogHistorical && dialogHistLtp) ? parseFloat(dialogHistLtp) : undefined;
+
+    // Helper: fetch closest 1-min candle close price at a given timestamp
+    const fetchHistClose = async (instrumentKey: string, atMs: number): Promise<number | undefined> => {
+      try {
+        const url = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${atMs}&limit=5`;
+        const res = await fetch(url);
+        const data = await res.json();
+        const candles: any[][] = data.data?.data?.candles || data.data?.candles || [];
+        if (candles.length === 0) return undefined;
+        const targetSec = Math.floor(atMs / 1000);
+        let closest = candles[0];
+        let minDiff = Math.abs(Math.floor(candles[0][0] / 1000) - targetSec);
+        candles.forEach(c => {
+          const diff = Math.abs(Math.floor(c[0] / 1000) - targetSec);
+          if (diff < minDiff) { minDiff = diff; closest = c; }
+        });
+        return closest[4]; // close price
+      } catch (e) {
+        console.error('Failed to fetch historical candle:', e);
+        return undefined;
+      }
+    };
+
+    // Fetch historical option LTP + spot price in parallel when historical mode is on
+    let histSpotPrice: number | undefined;
+    if (dialogHistorical && histDateTime) {
+      const spotKey = getSpotIndexKey(
+        selectedInstruments.find(i => getDisplayName(i.instrumentKey) === orderDialogData.instrument)?.instrumentKey
+        ?? selectedInstruments[0]?.instrumentKey ?? ''
+      );
+
+      const [fetchedOptionLtp, fetchedSpot] = await Promise.all([
+        // Auto-fetch option LTP only if user left the field blank
+        !histLtpVal ? fetchHistClose(orderDialogData.instrumentKey, histDateTime) : Promise.resolve(undefined),
+        spotKey ? fetchHistClose(spotKey, histDateTime) : Promise.resolve(undefined),
+      ]);
+
+      if (fetchedOptionLtp) histLtpVal = fetchedOptionLtp;
+      histSpotPrice = fetchedSpot;
+    }
+
     setPendingMtmOrder({
       instrument: orderDialogData.instrument,
       instrumentKey: orderDialogData.instrumentKey,
@@ -1854,19 +1995,37 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       lotSize: dialogLotMultiplier,
       totalQty: dialogLotMultiplier * lotFactor,
       transactionType: selectedTransactionType,
+      entryDateTime: histDateTime,
+      histLtp: histLtpVal,
+      histSpotPrice,
     });
     setShowMtmDestinationModal(true);
     setShowOrderDialog(false);
     setOrderDialogData(null);
     setSelectedTransactionType(null);
     setDialogLotMultiplier(1);
-  }, [orderDialogData, dialogLotMultiplier, selectedTransactionType]);
+    setDialogHistorical(false);
+    setDialogHistDate('');
+    setDialogHistTime('');
+    setDialogHistLtp('');
+  }, [orderDialogData, dialogLotMultiplier, selectedTransactionType, dialogHistorical, dialogHistDate, dialogHistTime, dialogHistLtp, selectedInstruments]);
 
   // Confirm destination for direct-to-MTM order
   const confirmMtmOrder = useCallback((strategyIndex: number) => {
     if (!pendingMtmOrder) return;
     setShowMtmDestinationModal(false);
     const now = Date.now();
+    // Capture spot price — use the index keys already subscribed by this component
+    const storeData = useMarketDataStore.getState().marketData;
+    const spotKey = getSpotIndexKey(
+      selectedInstruments.find(i => getDisplayName(i.instrumentKey) === pendingMtmOrder.instrument)?.instrumentKey
+      ?? selectedInstruments[0]?.instrumentKey ?? ''
+    );
+    // Prefer historical spot price if captured, else fall back to live store
+    const entrySpotPrice = pendingMtmOrder.histSpotPrice
+      ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+    const finalEntryDateTime = pendingMtmOrder.entryDateTime ?? now;
+    const finalEntryLTP = (pendingMtmOrder.histLtp && pendingMtmOrder.histLtp > 0) ? pendingMtmOrder.histLtp : pendingMtmOrder.ltp;
     const position: MTMPosition = {
       id: `${now}-${Math.random()}`,
       instrument: pendingMtmOrder.instrument,
@@ -1877,23 +2036,66 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       expiry: pendingMtmOrder.expiry,
       optionType: pendingMtmOrder.optionType as 'CE' | 'PE',
       transactionType: pendingMtmOrder.transactionType,
-      entryLTP: pendingMtmOrder.ltp,
+      entryLTP: finalEntryLTP,
       currentLTP: pendingMtmOrder.ltp,
       pnl: 0,
-      entryDateTime: now,
+      entryDateTime: finalEntryDateTime,
+      entrySpotPrice,
     };
     setPendingExternal({ positions: [position], strategyIndex });
     setShowMTMAnalyzer(true);
     setPendingMtmOrder(null);
-  }, [pendingMtmOrder]);
+  }, [pendingMtmOrder, selectedInstruments]);
 
   // Handle Send to Basket action (BUY or SELL based on selectedTransactionType)
-  const handleSendToBasket = useCallback(() => {
+  const handleSendToBasket = useCallback(async () => {
     if (!orderDialogData || !selectedTransactionType) return;
 
-    console.log(`${selectedTransactionType} order to Basket:`, orderDialogData);
-
     const lotFactor = getLotSizeByName(orderDialogData.instrument);
+
+    // Resolve historical overrides (same logic as handleSendToMTM)
+    const histDateTime = (dialogHistorical && dialogHistDate && dialogHistTime)
+      ? new Date(`${dialogHistDate}T${dialogHistTime}`).getTime()
+      : undefined;
+    let histLtpVal = (dialogHistorical && dialogHistLtp) ? parseFloat(dialogHistLtp) : undefined;
+    let histSpotPrice: number | undefined;
+
+    if (dialogHistorical && histDateTime) {
+      // Reuse the same candle-fetch helper
+      const fetchHistClose = async (instrumentKey: string, atMs: number): Promise<number | undefined> => {
+        try {
+          const url = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${atMs}&limit=5`;
+          const res = await fetch(url);
+          const json = await res.json();
+          const candles: any[][] = json.data?.data?.candles || json.data?.candles || [];
+          if (candles.length === 0) return undefined;
+          const targetSec = Math.floor(atMs / 1000);
+          let closest = candles[0];
+          let minDiff = Math.abs(Math.floor(candles[0][0] / 1000) - targetSec);
+          candles.forEach(c => {
+            const diff = Math.abs(Math.floor(c[0] / 1000) - targetSec);
+            if (diff < minDiff) { minDiff = diff; closest = c; }
+          });
+          return closest[4];
+        } catch {
+          return undefined;
+        }
+      };
+
+      const spotKey = getSpotIndexKey(
+        selectedInstruments.find(i => getDisplayName(i.instrumentKey) === orderDialogData.instrument)?.instrumentKey
+        ?? selectedInstruments[0]?.instrumentKey ?? ''
+      );
+      const [fetchedLtp, fetchedSpot] = await Promise.all([
+        !histLtpVal ? fetchHistClose(orderDialogData.instrumentKey, histDateTime) : Promise.resolve(undefined),
+        spotKey ? fetchHistClose(spotKey, histDateTime) : Promise.resolve(undefined),
+      ]);
+      if (fetchedLtp) histLtpVal = fetchedLtp;
+      histSpotPrice = fetchedSpot;
+    }
+
+    const entryPrice = (dialogHistorical && histLtpVal && histLtpVal > 0) ? histLtpVal : 0;
+
     addToBasket({
       instrument: orderDialogData.instrument,
       instrumentKey: orderDialogData.instrumentKey,
@@ -1903,14 +2105,20 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       transactionType: selectedTransactionType,
       lotSize: lotFactor,
       lots: dialogLotMultiplier,
-      price: 0,
-      orderType: 'MARKET',
+      price: entryPrice,
+      orderType: entryPrice > 0 ? 'LIMIT' : 'MARKET',
+      entryDateTime: histDateTime,
+      entrySpotPrice: histSpotPrice,
     });
     setShowOrderDialog(false);
     setOrderDialogData(null);
     setSelectedTransactionType(null);
     setDialogLotMultiplier(1);
-  }, [orderDialogData, dialogLotMultiplier, selectedTransactionType, addToBasket]);
+    setDialogHistorical(false);
+    setDialogHistDate('');
+    setDialogHistTime('');
+    setDialogHistLtp('');
+  }, [orderDialogData, dialogLotMultiplier, selectedTransactionType, dialogHistorical, dialogHistDate, dialogHistTime, dialogHistLtp, selectedInstruments, addToBasket]);
 
   // Function to scroll to ATM for Instrument 1
   const scrollToATM1 = useCallback(() => {
@@ -2768,6 +2976,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                 onExternalPositionsConsumed={() => setPendingExternal(null)}
                 onStrategyCountChange={setMtmStrategyCount}
                 onStrategyNameChange={setMtmStrategyName}
+                spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
               />
             </div>
           )}
@@ -2815,6 +3024,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                           onExternalPositionsConsumed={() => setPendingExternal(null)}
                           onStrategyCountChange={setMtmStrategyCount}
                           onStrategyNameChange={setMtmStrategyName}
+                          spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
                         />
                       </div>
                     </Panel>
@@ -2981,7 +3191,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
               </div>
               {/* Close X */}
               <button
-                onClick={() => { setShowOrderDialog(false); setOrderDialogData(null); setDialogLotMultiplier(1); setSelectedTransactionType(null); }}
+                onClick={() => { setShowOrderDialog(false); setOrderDialogData(null); setDialogLotMultiplier(1); setSelectedTransactionType(null); setDialogHistorical(false); setDialogHistDate(''); setDialogHistTime(''); setDialogHistLtp(''); }}
                 style={{
                   width: '26px', height: '26px', borderRadius: '6px',
                   background: 'transparent',
@@ -3266,6 +3476,93 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                   SELL
                 </button>
               </div>
+            </div>
+
+            {/* ── Historical Entry Toggle ── */}
+            <div style={{ padding: '10px 16px', borderBottom: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)'}` }}>
+              <button
+                onClick={() => setDialogHistorical(h => !h)}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: '8px',
+                  background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%',
+                }}
+              >
+                <div style={{
+                  width: '32px', height: '18px', borderRadius: '9px',
+                  background: dialogHistorical
+                    ? 'rgba(251,191,36,0.8)'
+                    : theme === 'dark' ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.15)',
+                  position: 'relative', transition: 'background 0.2s', flexShrink: 0,
+                }}>
+                  <div style={{
+                    position: 'absolute', top: '2px',
+                    left: dialogHistorical ? '16px' : '2px',
+                    width: '14px', height: '14px', borderRadius: '50%',
+                    background: '#fff', transition: 'left 0.2s',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.3)',
+                  }} />
+                </div>
+                <span style={{ fontSize: '12px', fontWeight: '600', color: dialogHistorical ? '#fbbf24' : subtleTextColor }}>
+                  Historical Entry
+                </span>
+              </button>
+
+              {dialogHistorical && (
+                <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  {/* Date + Time row */}
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: '10px', color: subtleTextColor, fontWeight: '600', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Date</div>
+                      <input
+                        type="date"
+                        value={dialogHistDate}
+                        onChange={e => setDialogHistDate(e.target.value)}
+                        style={{
+                          width: '100%', padding: '6px 8px', borderRadius: '7px',
+                          background: theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)',
+                          border: `1px solid ${theme === 'dark' ? 'rgba(251,191,36,0.35)' : 'rgba(251,191,36,0.5)'}`,
+                          color: textColor, fontSize: '12px', outline: 'none',
+                          colorScheme: theme === 'dark' ? 'dark' : 'light',
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </div>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontSize: '10px', color: subtleTextColor, fontWeight: '600', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Time</div>
+                      <input
+                        type="time"
+                        value={dialogHistTime}
+                        onChange={e => setDialogHistTime(e.target.value)}
+                        style={{
+                          width: '100%', padding: '6px 8px', borderRadius: '7px',
+                          background: theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)',
+                          border: `1px solid ${theme === 'dark' ? 'rgba(251,191,36,0.35)' : 'rgba(251,191,36,0.5)'}`,
+                          color: textColor, fontSize: '12px', outline: 'none',
+                          colorScheme: theme === 'dark' ? 'dark' : 'light',
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </div>
+                  </div>
+                  {/* Historical LTP */}
+                  <div>
+                    <div style={{ fontSize: '10px', color: subtleTextColor, fontWeight: '600', marginBottom: '4px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>Entry LTP ₹ <span style={{ color: '#6b7280', fontWeight: '400', textTransform: 'none' }}>(auto-fetched if blank)</span></div>
+                    <input
+                      type="number"
+                      value={dialogHistLtp}
+                      placeholder={`Auto from candle (live: ${orderDialogData.ltp.toFixed(2)})`}
+                      onChange={e => setDialogHistLtp(e.target.value)}
+                      style={{
+                        width: '100%', padding: '6px 8px', borderRadius: '7px',
+                        background: theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)',
+                        border: `1px solid ${theme === 'dark' ? 'rgba(251,191,36,0.35)' : 'rgba(251,191,36,0.5)'}`,
+                        color: '#fbbf24', fontSize: '13px', fontWeight: '600', outline: 'none',
+                        boxSizing: 'border-box',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* ── Send To ── */}

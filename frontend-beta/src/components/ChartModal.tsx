@@ -28,6 +28,7 @@ export interface PositionMetadata {
   entryDateTime: number;
   instrument: string;
   chartMode?: 'live' | 'history'; // Chart mode for tooltip filtering
+  exitEvent?: { timestamp: number; kind: 'target' | 'sl' | 'exit' }; // Only on first position if strategy exited
 }
 
 export interface ChartModalRef {
@@ -38,6 +39,8 @@ export interface ChartModalRef {
   updateDynamicSeries: (seriesData: DynamicSeriesData[], strike?: number, expiry?: string, positions?: PositionMetadata[]) => void; // For MTM with multiple positions
   prependDynamicSeries: (seriesData: DynamicSeriesData[]) => void;
   toggleDynamicSeries: (label: string, visible: boolean) => void;
+  addExitMarker: (exitEvent: { timestamp: number; kind: 'target' | 'sl' | 'exit' }) => void;
+  addEntryMarkers: (newPositions: PositionMetadata[]) => void;
 }
 
 interface ChartModalProps {
@@ -56,6 +59,9 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
   const putMTMSeriesRef = useRef<any>(null);
   const dynamicSeriesRefs = useRef<Map<string, any>>(new Map()); // For multiple position series
   const dynamicMarkersRefs = useRef<Map<string, any>>(new Map()); // Series markers plugins per MTM series
+  const dynamicEntryMarkersRefs = useRef<Map<string, any[]>>(new Map()); // Entry markers per series (for rebuilding on exit)
+  const dynamicExitMarkersRefs = useRef<Map<string, any>>(new Map()); // Single exit marker per series (for rebuilding on new entry)
+  const dynamicLastTsRefs = useRef<Map<string, number>>(new Map()); // Last known timestamp per series (for exit marker clamping)
   const hiddenLTPSeriesRefs = useRef<Map<string, any>>(new Map()); // Hidden per-instrumentKey LTP series for tooltip
   const spotSeriesRefs = useRef<Map<string, any>>(new Map()); // Visible spot index series — key: spotKey, value: series
   const straddleLTPSeriesRef = useRef<any>(null);
@@ -304,6 +310,9 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       });
       dynamicSeriesRefs.current.clear();
       dynamicMarkersRefs.current.clear();
+      dynamicEntryMarkersRefs.current.clear();
+      dynamicExitMarkersRefs.current.clear();
+      dynamicLastTsRefs.current.clear();
 
       // Clear existing hidden LTP series
       hiddenLTPSeriesRefs.current.forEach((series) => {
@@ -383,17 +392,23 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
         // Add entry markers for positions belonging to this MTM series
         if (positions && positions.length > 0) {
-          // Match instrument name from label like "NIFTY MTM (2 pos)" or "Total MTM (N positions)"
-          const instrumentMatch = seriesInfo.label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/);
-          const isTotalMTM = seriesInfo.label.match(/^Total MTM\s+\(\d+ positions\)$/);
-          const relevantPositions = instrumentMatch
+          // Match instrument name from label:
+          //   "NIFTY MTM (2 pos)"  OR  "Strategy 1 — NIFTY MTM"
+          //   "Total MTM (3 positions)"  OR  "Strategy 1 — Total MTM"
+          const instrumentMatch =
+            seriesInfo.label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/) ||
+            seriesInfo.label.match(/^.+\s+—\s+(.+?)\s+MTM$/);
+          const isTotalMTM =
+            seriesInfo.label.match(/^Total MTM\s+\(\d+ positions\)$/) ||
+            seriesInfo.label.match(/^.+\s+—\s+Total MTM$/);
+          const relevantPositions = (instrumentMatch && !isTotalMTM)
             ? positions.filter(p => p.instrument === instrumentMatch[1])
             : isTotalMTM
               ? positions
               : [];
 
           if (relevantPositions.length > 0) {
-            const entryMarkers = relevantPositions.map(pos => {
+            const entryMarkers: any[] = relevantPositions.map(pos => {
               const entryTs = Math.floor(pos.entryDateTime / 1000);
               // Snap to nearest minute candle timestamp
               const snappedTs = Math.floor(entryTs / 60) * 60;
@@ -407,9 +422,47 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
                 size: 1.5,
               };
             });
+
+            // Save entry-only markers so addExitMarker can rebuild without losing them
+            dynamicEntryMarkersRefs.current.set(seriesInfo.label, entryMarkers);
+
+            const allMarkers = [...entryMarkers];
+
+            // Add exit / target / SL marker if any position carries an exitEvent at load time
+            const exitEventPos = positions.find(p => p.exitEvent);
+            if (exitEventPos?.exitEvent) {
+              const { timestamp, kind } = exitEventPos.exitEvent;
+              const exitTs = Math.floor(timestamp / 1000);
+              let snappedExitTs = Math.floor(exitTs / 60) * 60;
+
+              // Clamp to last available data point — lightweight-charts silently drops
+              // markers whose timestamp is beyond the series data range
+              try {
+                const sd = newSeries.data();
+                if (sd.length > 0) {
+                  const lastTs = sd[sd.length - 1].time as number;
+                  if (snappedExitTs > lastTs) snappedExitTs = lastTs;
+                }
+              } catch { /* ignore */ }
+
+              const exitColor = kind === 'target' ? '#10b981' : kind === 'sl' ? '#ef4444' : '#f59e0b';
+              const exitText = kind === 'target' ? 'Target Hit' : kind === 'sl' ? 'SL Triggered' : 'Exited';
+              const exitMarkerObj = {
+                time: snappedExitTs as any,
+                position: 'aboveBar' as 'aboveBar',
+                color: exitColor,
+                shape: 'circle' as 'circle',
+                text: exitText,
+                size: 2,
+              };
+              allMarkers.push(exitMarkerObj);
+              // Store so addEntryMarkers can preserve it when new positions arrive later
+              dynamicExitMarkersRefs.current.set(seriesInfo.label, exitMarkerObj);
+            }
+
             // Sort markers by time (required by lightweight-charts)
-            entryMarkers.sort((a, b) => (a.time as number) - (b.time as number));
-            const markersPlugin = createSeriesMarkers(newSeries, entryMarkers);
+            allMarkers.sort((a, b) => (a.time as number) - (b.time as number));
+            const markersPlugin = createSeriesMarkers(newSeries, allMarkers);
             dynamicMarkersRefs.current.set(seriesInfo.label, markersPlugin);
           }
         }
@@ -544,6 +597,130 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
         }
       });
       console.log('✅ Prepended dynamic series data with deduplication');
+    },
+    addExitMarker: (exitEvent: { timestamp: number; kind: 'target' | 'sl' | 'exit' }) => {
+      if (dynamicSeriesRefs.current.size === 0) return; // series not loaded yet — caller retries
+
+      const exitTs = Math.floor(exitEvent.timestamp / 1000);
+      const snappedTs = Math.floor(exitTs / 60) * 60;
+      const exitColor = exitEvent.kind === 'target' ? '#10b981' : exitEvent.kind === 'sl' ? '#ef4444' : '#f59e0b';
+      const exitText = exitEvent.kind === 'target' ? 'Target Hit' : exitEvent.kind === 'sl' ? 'SL Triggered' : 'Exited';
+
+      // Update markers for every visible MTM series using saved entry markers + new exit marker
+      dynamicSeriesRefs.current.forEach((series, label) => {
+        // Snap exit timestamp to the last bar in the series so the marker is always within
+        // the data range — lightweight-charts silently drops out-of-range markers.
+        // Prefer the tracked live timestamp (updated every tick); fall back to series.data().
+        let markerTs = snappedTs;
+        const trackedLastTs = dynamicLastTsRefs.current.get(label);
+        if (trackedLastTs && snappedTs > trackedLastTs) {
+          markerTs = trackedLastTs;
+        } else {
+          try {
+            const seriesData = series.data();
+            if (seriesData.length > 0) {
+              const lastTs = seriesData[seriesData.length - 1].time as number;
+              if (snappedTs > lastTs) markerTs = lastTs;
+            }
+          } catch { /* ignore */ }
+        }
+
+        const exitMarker = {
+          time: markerTs as any,
+          position: 'aboveBar' as const,
+          color: exitColor,
+          shape: 'circle' as const,
+          text: exitText,
+          size: 2,
+        };
+
+        // Store exit marker so addEntryMarkers can preserve it later
+        dynamicExitMarkersRefs.current.set(label, exitMarker);
+
+        const entryMarkers = dynamicEntryMarkersRefs.current.get(label) ?? [];
+        const allMarkers = [...entryMarkers, exitMarker]
+          .sort((a, b) => (a.time as number) - (b.time as number));
+
+        const existingPlugin = dynamicMarkersRefs.current.get(label);
+        if (existingPlugin && typeof existingPlugin.setMarkers === 'function') {
+          existingPlugin.setMarkers(allMarkers);
+        } else {
+          const markersPlugin = createSeriesMarkers(series, allMarkers);
+          dynamicMarkersRefs.current.set(label, markersPlugin);
+        }
+      });
+    },
+
+    addEntryMarkers: (newPositions: PositionMetadata[]) => {
+      if (dynamicSeriesRefs.current.size === 0 || newPositions.length === 0) return;
+
+      // Also append to positionsMetadata so tooltip covers new positions
+      setPositionsMetadata(prev => {
+        const existingIds = new Set(prev.map(p => p.id));
+        const toAdd = newPositions.filter(p => !existingIds.has(p.id));
+        return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+      });
+
+      // Build new entry markers from the new positions
+      const newMarkers: { label: string; marker: any }[] = [];
+      newPositions.forEach(pos => {
+        const entryTs = Math.floor(pos.entryDateTime / 1000);
+        const snappedTs = Math.floor(entryTs / 60) * 60;
+        const isBuy = pos.transactionType === 'BUY';
+        const marker = {
+          time: snappedTs as any,
+          position: (isBuy ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
+          color: isBuy ? '#22c55e' : '#ef4444',
+          shape: (isBuy ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
+          text: `${pos.transactionType} ${pos.strike}${pos.optionType}`,
+          size: 1.5,
+        };
+        // Add to every MTM series whose label matches this position's instrument
+        // (per-instrument series) or to the Total MTM series
+        dynamicSeriesRefs.current.forEach((_, label) => {
+          const instrumentMatch =
+            label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/) ||
+            label.match(/^.+\s+—\s+(.+?)\s+MTM$/);
+          const isTotalMTM =
+            label.match(/^Total MTM\s+\(\d+ positions\)$/) ||
+            label.match(/^.+\s+—\s+Total MTM$/);
+          const belongsHere = isTotalMTM
+            ? true
+            : instrumentMatch
+              ? pos.instrument === instrumentMatch[1]
+              : false;
+          if (belongsHere) newMarkers.push({ label, marker });
+        });
+      });
+
+      if (newMarkers.length === 0) return;
+
+      // Append markers to each affected series
+      const affectedLabels = new Set(newMarkers.map(m => m.label));
+      affectedLabels.forEach(label => {
+        const series = dynamicSeriesRefs.current.get(label);
+        if (!series) return;
+
+        const markersToAdd = newMarkers.filter(m => m.label === label).map(m => m.marker);
+        const existing = dynamicEntryMarkersRefs.current.get(label) ?? [];
+        const updated = [...existing, ...markersToAdd];
+        dynamicEntryMarkersRefs.current.set(label, updated);
+
+        // Rebuild: entry markers + any stored exit marker
+        const existingPlugin = dynamicMarkersRefs.current.get(label);
+        const exitMarker = dynamicExitMarkersRefs.current.get(label) ?? null;
+        const allMarkers = exitMarker ? [...updated, exitMarker] : [...updated];
+        allMarkers.sort((a, b) => (a.time as number) - (b.time as number));
+
+        if (existingPlugin && typeof existingPlugin.setMarkers === 'function') {
+          existingPlugin.setMarkers(allMarkers);
+        } else {
+          const markersPlugin = createSeriesMarkers(series, allMarkers);
+          dynamicMarkersRefs.current.set(label, markersPlugin);
+        }
+      });
+
+      console.log(`📍 ChartModal: Added entry markers for ${newPositions.length} new position(s)`);
     },
   }));
 
@@ -1127,8 +1304,8 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
   // Real-time WebSocket updates for dynamic series (MTM charts)
   useEffect(() => {
-    if (!isVisible || positionsMetadata.length === 0 || (dynamicSeriesRefs.current.size === 0 && spotSeriesRefs.current.size === 0)) {
-      console.log('⏸️ Real-time subscription skipped:', { isVisible, positionsCount: positionsMetadata.length, seriesCount: dynamicSeriesRefs.current.size });
+    if ((!isVisible && !embedded) || positionsMetadata.length === 0 || (dynamicSeriesRefs.current.size === 0 && spotSeriesRefs.current.size === 0)) {
+      console.log('⏸️ Real-time subscription skipped:', { isVisible, embedded, positionsCount: positionsMetadata.length, seriesCount: dynamicSeriesRefs.current.size });
       return;
     }
 
@@ -1203,17 +1380,13 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
         let value: number | undefined;
 
-        // --- Instrument-grouped MTM: "NIFTY MTM (N pos)" / "BANKNIFTY MTM (N pos)" ---
-        // Match label like "<INSTRUMENT> MTM (<N> pos)"
-        const instrumentMTMMatch = label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/);
-        if (instrumentMTMMatch) {
-          const instrumentName = instrumentMTMMatch[1];
-          const instrumentPositions = positionsMetadata.filter(p => p.instrument === instrumentName);
-          if (instrumentPositions.length === 0) return;
-
+        // --- Combined total MTM ---
+        // MUST be checked BEFORE instrument MTM: "Strategy 1 — Total MTM" would otherwise
+        // be captured by the instrument regex below, extracting "Total" as an instrument name.
+        if (label.match(/^Total MTM\s+\(\d+ positions\)$/) || label.match(/^.+\s+—\s+Total MTM$/)) {
           let totalPnl = 0;
           let allHaveData = true;
-          for (const pos of instrumentPositions) {
+          for (const pos of positionsMetadata) {
             const ltp = liveLTPs.get(pos.instrumentKey);
             if (ltp === undefined) { allHaveData = false; break; }
             const qty = pos.totalQty || pos.lotSize;
@@ -1225,11 +1398,19 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
           value = totalPnl;
         }
 
-        // --- Combined total MTM: "Total MTM (N positions)" ---
-        else if (label.match(/^Total MTM\s+\(\d+ positions\)$/)) {
+        // --- Instrument-grouped MTM ---
+        // Matches: "NIFTY MTM (2 pos)"  OR  "Strategy 1 — NIFTY MTM"
+        else if (label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/) || label.match(/^.+\s+—\s+(.+?)\s+MTM$/)) {
+          const instrumentMTMMatch =
+            label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/) ||
+            label.match(/^.+\s+—\s+(.+?)\s+MTM$/)!;
+          const instrumentName = instrumentMTMMatch[1];
+          const instrumentPositions = positionsMetadata.filter(p => p.instrument === instrumentName);
+          if (instrumentPositions.length === 0) return;
+
           let totalPnl = 0;
           let allHaveData = true;
-          for (const pos of positionsMetadata) {
+          for (const pos of instrumentPositions) {
             const ltp = liveLTPs.get(pos.instrumentKey);
             if (ltp === undefined) { allHaveData = false; break; }
             const qty = pos.totalQty || pos.lotSize;
@@ -1267,6 +1448,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
         if (value === undefined) return;
         series.update({ time: ts as any, value });
+        dynamicLastTsRefs.current.set(label, ts); // track latest bar timestamp for exit marker clamping
         console.log(`🔄 ChartModal: ${shouldAppend ? 'APPEND' : 'UPDATE'} ${label}: ${value.toFixed(2)}`);
       });
 

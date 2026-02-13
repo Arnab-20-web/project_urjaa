@@ -36,7 +36,17 @@ export interface Position {
   currentLTP: number;
   pnl: number;
   entryDateTime: number; // Timestamp in milliseconds when the position was entered
+  entrySpotPrice?: number; // Spot index price at entry time
 }
+
+// Map instrument display name -> spot index key (for live spot lookup)
+const SPOT_KEY_MAP: Record<string, string> = {
+  'NIFTY': 'NSE_INDEX|Nifty 50',
+  'BANKNIFTY': 'NSE_INDEX|Nifty Bank',
+  'FINNIFTY': 'NSE_INDEX|NIFTY FIN SERVICE',
+  'MIDCPNIFTY': 'NSE_INDEX|NIFTY MID SELECT',
+  'SENSEX': 'BSE_INDEX|SENSEX',
+};
 
 interface MTMAnalyzerProps {
   theme?: 'light' | 'dark';
@@ -61,6 +71,7 @@ interface MTMAnalyzerProps {
   onExternalPositionsConsumed?: () => void; // Called after externalPositions have been merged
   onStrategyCountChange?: (count: number) => void; // Reports current number of strategy tabs
   onStrategyNameChange?: (name: string) => void; // Reports active strategy name
+  spotInstrumentKeys?: string[]; // Spot index keys already subscribed by parent (e.g. ['NSE_INDEX|Nifty 50'])
 }
 
 export default function MTMAnalyzer({
@@ -76,6 +87,7 @@ export default function MTMAnalyzer({
   onExternalPositionsConsumed,
   onStrategyCountChange,
   onStrategyNameChange,
+  spotInstrumentKeys = [],
 }: MTMAnalyzerProps) {
   // Theme colors
   const bgColor = theme === 'light' ? '#ffffff' : '#1a1a1a';
@@ -116,6 +128,7 @@ export default function MTMAnalyzer({
   const [lotSize, setLotSize] = useState<number>(1);
   const [totalQty, setTotalQty] = useState<number>(1); // lotSize * contractSize, used for P&L
   const [entryPrice, setEntryPrice] = useState<number>(0);
+  const [dialogSpotPrice, setDialogSpotPrice] = useState<number>(0); // Spot index price shown/entered in order dialog
   const [entryDate, setEntryDate] = useState<string>('');
   const [entryTime, setEntryTime] = useState<string>('');
   const [isDragging, setIsDragging] = useState(false);
@@ -137,6 +150,14 @@ export default function MTMAnalyzer({
   );
   // Per-tab triggered state (for in-tab banner on active tab)
   const [tabTpslTriggered, setTabTpslTriggered] = useState<('TP' | 'SL' | null)[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => null)
+  );
+  // Per-tab timestamp of when TP/SL fired (milliseconds) — for chart markers
+  const [tabTpslTriggeredAt, setTabTpslTriggeredAt] = useState<(number | null)[]>(
+    Array.from({ length: INITIAL_STRATEGY_COUNT }, () => null)
+  );
+  // Per-tab spot price at exit (when TP/SL fires)
+  const [tabExitSpotPrice, setTabExitSpotPrice] = useState<(number | null)[]>(
     Array.from({ length: INITIAL_STRATEGY_COUNT }, () => null)
   );
   // Per-tab frozen flag and triggered guard — stored in refs so LTP effect can read without re-running
@@ -168,7 +189,15 @@ export default function MTMAnalyzer({
 
   const setActiveTP = (v: number) => setTabTP(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
   const setActiveSL = (v: number) => setTabSL(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
-  const setTpslTriggered = (v: 'TP' | 'SL' | null) => setTabTpslTriggered(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
+  const setTpslTriggered = (v: 'TP' | 'SL' | null) => {
+    setTabTpslTriggered(prev => { const next = [...prev]; next[activeStrategy] = v; return next; });
+    if (v === null) {
+      setTabTpslTriggeredAt(prev => { const next = [...prev]; next[activeStrategy] = null; return next; });
+      setTabExitSpotPrice(prev => { const next = [...prev]; next[activeStrategy] = null; return next; });
+    }
+  };
+  const activeTpslTriggeredAt = tabTpslTriggeredAt[activeStrategy] ?? null;
+  const activeExitSpotPrice = tabExitSpotPrice[activeStrategy] ?? null;
 
   // Keep a ref to activeStrategy so effects that shouldn't re-run on tab changes
   // can still read the latest value (avoids stale closure)
@@ -193,6 +222,8 @@ export default function MTMAnalyzer({
     setTabTP(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(0)]; });
     setTabSL(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(0)]; });
     setTabTpslTriggered(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(null)]; });
+    setTabTpslTriggeredAt(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(null)]; });
+    setTabExitSpotPrice(prev => { if (prev.length >= n) return prev; return [...prev, ...Array(n - prev.length).fill(null)]; });
     if (tabFrozenRef.current.length < n) tabFrozenRef.current = [...tabFrozenRef.current, ...Array(n - tabFrozenRef.current.length).fill(false)];
     if (tabTpslTriggeredRef.current.length < n) tabTpslTriggeredRef.current = [...tabTpslTriggeredRef.current, ...Array(n - tabTpslTriggeredRef.current.length).fill(null)];
   }, [strategyNames.length]);
@@ -217,6 +248,14 @@ export default function MTMAnalyzer({
         if (parsed.names && Array.isArray(parsed.names)) {
           setStrategyNames(parsed.names);
         }
+        if (parsed.tabTP && Array.isArray(parsed.tabTP)) {
+          setTabTP(parsed.tabTP);
+          setGlobalTPDraft(parsed.tabTP[0] > 0 ? String(parsed.tabTP[0]) : '');
+        }
+        if (parsed.tabSL && Array.isArray(parsed.tabSL)) {
+          setTabSL(parsed.tabSL);
+          setGlobalSLDraft(parsed.tabSL[0] > 0 ? String(parsed.tabSL[0]) : '');
+        }
       } catch {
         // fallback: try legacy single-strategy format
         const legacy = localStorage.getItem('mtm-analyzer-positions');
@@ -236,13 +275,15 @@ export default function MTMAnalyzer({
     }
   }, []);
 
-  // Sync all strategy positions to localStorage
+  // Sync all strategy positions + TP/SL to localStorage
   useEffect(() => {
     const hasAny = strategyPositions.some(sp => sp.length > 0);
     if (hasAny) {
       localStorage.setItem('mtm-analyzer-strategy-data', JSON.stringify({
         positions: strategyPositions,
         names: strategyNames,
+        tabTP,
+        tabSL,
       }));
     } else {
       localStorage.removeItem('mtm-analyzer-strategy-data');
@@ -253,7 +294,7 @@ export default function MTMAnalyzer({
     if (onStrategyNameChange) {
       onStrategyNameChange(strategyNames[activeStrategy] ?? '');
     }
-  }, [strategyPositions, strategyNames, activeStrategy, onPositionsChange, onStrategyNameChange]);
+  }, [strategyPositions, strategyNames, tabTP, tabSL, activeStrategy, onPositionsChange, onStrategyNameChange]);
 
   // Show order dialog when orderData prop changes
   useEffect(() => {
@@ -261,6 +302,15 @@ export default function MTMAnalyzer({
       setOrderDialogData(orderData);
       setShowOrderDialog(true);
       setEntryPrice(orderData.ltp);
+      // Pre-fill spot price using keys already subscribed by parent RatioSpreadAnalyzer
+      const storeData = useMarketDataStore.getState().marketData;
+      const spotFromParent = spotInstrumentKeys
+        .map(k => storeData.get(k)?.ltp ?? 0)
+        .find(v => v > 0) ?? 0;
+      // Fallback to SPOT_KEY_MAP if parent keys not provided
+      const fallbackKey = SPOT_KEY_MAP[orderData.instrument.toUpperCase()];
+      const spotLtp = spotFromParent > 0 ? spotFromParent : (fallbackKey ? (storeData.get(fallbackKey)?.ltp ?? 0) : 0);
+      setDialogSpotPrice(spotLtp);
       if (orderData.defaultLotSize && orderData.defaultLotSize > 0) {
         setLotSize(orderData.defaultLotSize);
       }
@@ -340,6 +390,7 @@ export default function MTMAnalyzer({
     { id: 'optionType', title: 'Type', width: 50 },
     { id: 'transactionType', title: 'B/S', width: 50 },
     { id: 'entryPrice', title: 'Entry ₹', width: 85 },
+    { id: 'entrySpot', title: 'Spot @Entry', width: 90 },
     { id: 'entryDate', title: 'Entry Date', width: 95 },
     { id: 'entryTime', title: 'Time', width: 80 },
     { id: 'currentLTP', title: 'Current ₹', width: 85 },
@@ -431,6 +482,14 @@ export default function MTMAnalyzer({
       tabTpslTriggeredRef.current[tabIdx] = kind;
       tabFrozenRef.current[tabIdx] = true;
       setTabTpslTriggered(prev => { const next = [...prev]; next[tabIdx] = kind; return next; });
+      setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = Date.now(); return next; });
+      // Capture spot price at exit moment — prefer keys already subscribed by parent
+      const exitStoreData = useMarketDataStore.getState().marketData;
+      const exitSpotFromParent = spotInstrumentKeys.map(k => exitStoreData.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;
+      const exitInstrument = tabPositions[0]?.instrument?.toUpperCase();
+      const exitFallbackKey = exitInstrument ? SPOT_KEY_MAP[exitInstrument] : undefined;
+      const exitSpot = exitSpotFromParent > 0 ? exitSpotFromParent : (exitFallbackKey ? (exitStoreData.get(exitFallbackKey)?.ltp ?? null) : null);
+      if (exitSpot) setTabExitSpotPrice(prev => { const next = [...prev]; next[tabIdx] = exitSpot; return next; });
 
       // If it's a background tab, push a notification so user gets alerted
       if (tabIdx !== activeStrategyRef.current) {
@@ -471,6 +530,7 @@ export default function MTMAnalyzer({
       currentLTP: entryPrice,
       pnl: 0,
       entryDateTime: entryDateTime,
+      entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
     };
 
     console.log('MTMAnalyzer - New position created:', newPosition);
@@ -481,10 +541,11 @@ export default function MTMAnalyzer({
     setLotSize(1);
     setTotalQty(1);
     setEntryPrice(0);
+    setDialogSpotPrice(0);
     pushToast('buy', 'BUY Order Placed',
       `${orderDialogData.instrument} ${orderDialogData.strike}${orderDialogData.optionType}  ·  ${lotSize} lot${lotSize !== 1 ? 's' : ''}  @  ₹${entryPrice}`
     );
-  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime, pushToast]);
+  }, [orderDialogData, lotSize, totalQty, entryPrice, dialogSpotPrice, entryDate, entryTime, pushToast]);
 
   // Handle Sell Order
   const handleSellOrder = useCallback(() => {
@@ -511,6 +572,7 @@ export default function MTMAnalyzer({
       currentLTP: entryPrice,
       pnl: 0,
       entryDateTime: entryDateTime,
+      entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
     };
 
     console.log('MTMAnalyzer - New position created:', newPosition);
@@ -521,10 +583,11 @@ export default function MTMAnalyzer({
     setLotSize(1);
     setTotalQty(1);
     setEntryPrice(0);
+    setDialogSpotPrice(0);
     pushToast('sell', 'SELL Order Placed',
       `${orderDialogData.instrument} ${orderDialogData.strike}${orderDialogData.optionType}  ·  ${lotSize} lot${lotSize !== 1 ? 's' : ''}  @  ₹${entryPrice}`
     );
-  }, [orderDialogData, lotSize, totalQty, entryPrice, entryDate, entryTime, pushToast]);
+  }, [orderDialogData, lotSize, totalQty, entryPrice, dialogSpotPrice, entryDate, entryTime, pushToast]);
 
   // Handle Delete Position
   const handleDeletePosition = useCallback((positionId: string) => {
@@ -1349,7 +1412,12 @@ export default function MTMAnalyzer({
                     {tpslTriggered === 'TP' ? 'Target Profit Reached!' : 'Stop Loss Triggered!'}
                   </div>
                   <div style={{ fontSize: '11px', color: subtleTextColor }}>
-                    All positions have been closed.
+                    All positions frozen.
+                    {activeExitSpotPrice != null && (
+                      <span style={{ marginLeft: '6px', color: '#facc15', fontWeight: '600' }}>
+                        Spot @ exit: {activeExitSpotPrice.toFixed(2)}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1545,6 +1613,19 @@ export default function MTMAnalyzer({
                               allowOverlay: false,
                               themeOverride: {
                                 textDark: '#3b82f6',
+                              },
+                            };
+                          }
+
+                          if (columnId === 'entrySpot') {
+                            const spot = position.entrySpotPrice;
+                            return {
+                              kind: GridCellKind.Text,
+                              data: spot ? spot.toFixed(2) : '—',
+                              displayData: spot ? spot.toFixed(2) : '—',
+                              allowOverlay: false,
+                              themeOverride: {
+                                textDark: spot ? '#facc15' : '#4b5563',
                               },
                             };
                           }
@@ -1850,7 +1931,15 @@ export default function MTMAnalyzer({
             background: cardBg,
             borderRadius: '0 0 12px 12px',
           }}>
-            <MTMChart key={activeStrategy} positions={positions} theme={theme} strategyName={strategyNames[activeStrategy]} />
+            <MTMChart
+              key={activeStrategy}
+              positions={positions}
+              theme={theme}
+              strategyName={strategyNames[activeStrategy]}
+              exitEvent={tpslTriggered && activeTpslTriggeredAt
+                ? { timestamp: activeTpslTriggeredAt, kind: tpslTriggered === 'TP' ? 'target' : 'sl' }
+                : undefined}
+            />
           </div>
         )}
       </div>
@@ -1992,6 +2081,38 @@ export default function MTMAnalyzer({
                       border: `2px solid #3b82f6`,
                       borderRadius: '6px',
                       color: textColor,
+                      fontSize: '14px',
+                      fontWeight: '600',
+                      width: '120px',
+                      textAlign: 'center',
+                      outline: 'none',
+                    }}
+                  />
+                </div>
+
+                {/* Spot Price Input */}
+                <div style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  paddingTop: '0.5rem',
+                }}>
+                  <label style={{ fontSize: '13px', fontWeight: '600', color: '#facc15' }}>
+                    Spot Price:
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.05"
+                    value={dialogSpotPrice || ''}
+                    placeholder="Auto"
+                    onChange={(e) => setDialogSpotPrice(parseFloat(e.target.value) || 0)}
+                    style={{
+                      padding: '8px 12px',
+                      background: inputBg,
+                      border: `2px solid #facc15`,
+                      borderRadius: '6px',
+                      color: '#facc15',
                       fontSize: '14px',
                       fontWeight: '600',
                       width: '120px',
@@ -2149,6 +2270,7 @@ export default function MTMAnalyzer({
                 setOrderDialogData(null);
                 setLotSize(1);
                 setEntryPrice(0);
+                setDialogSpotPrice(0);
               }}
               style={{
                 width: '100%',
