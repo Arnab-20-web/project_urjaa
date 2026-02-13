@@ -230,7 +230,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
             label: strategyNameRef.current ? `${strategyNameRef.current} — ${instrumentName} MTM` : `${instrumentName} MTM (${instrumentPositions.length} pos)`,
             color,
             priceScaleId: 'right',
-            lineWidth: 3,
+            lineWidth: 2,
           });
         }
       });
@@ -388,7 +388,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
             label: strategyNameRef.current ? `${strategyNameRef.current} — ${instrumentName} MTM` : `${instrumentName} MTM (${instrumentPositions.length} pos)`,
             color,
             priceScaleId: 'right',
-            lineWidth: 3,
+            lineWidth: 2,
           });
         }
       });
