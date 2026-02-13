@@ -83,6 +83,7 @@ interface LWChartProps {
   callVolData?: LineData[];
   putVolData?: LineData[];
   volumeBars: VolBar[];
+  showVolume?: boolean;
   isDark: boolean;
   onRangeChange?: (range: TimeRange) => void;
   syncRange?: TimeRange | null;
@@ -97,6 +98,7 @@ function LWChart({
   callVolData = [],
   putVolData  = [],
   volumeBars,
+  showVolume = true,
   isDark,
   onRangeChange,
   syncRange,
@@ -175,6 +177,8 @@ function LWChart({
       lineWidth: 2,
       title: callLabel,
       priceScaleId: 'right',
+      priceLineVisible: false,
+      lastPriceAnimation: 0,
     }, 0);
     callSer.priceScale().applyOptions({ scaleMargins: { top: 0.05, bottom: 0.2 } });
     callSerRef.current = callSer;
@@ -185,6 +189,8 @@ function LWChart({
       lineWidth: 2,
       title: putLabel,
       priceScaleId: 'right',
+      priceLineVisible: false,
+      lastPriceAnimation: 0,
     }, 0);
     putSerRef.current = putSer;
 
@@ -226,14 +232,16 @@ function LWChart({
     spreadSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
     spreadSerRef.current = spreadSer;
 
-    // ── Pane 2: Volume histogram ──────────────────────────────────────────────
-    const volSer = chart.addSeries(HistogramSeries, {
-      priceFormat: { type: 'volume' },
-      priceScaleId: 'right',
-      title: 'Volume',
-    }, 2);
-    volSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0 } });
-    volSerRef.current = volSer;
+    // ── Pane 2: Volume histogram (strike mode only) ───────────────────────────
+    if (showVolume) {
+      const volSer = chart.addSeries(HistogramSeries, {
+        priceFormat: { type: 'volume' },
+        priceScaleId: 'right',
+        title: 'Volume',
+      }, 2);
+      volSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0 } });
+      volSerRef.current = volSer;
+    }
 
     // ── Range change broadcast ────────────────────────────────────────────────
     chart.timeScale().subscribeVisibleLogicalRangeChange((range: LogicalRange | null) => {
@@ -890,6 +898,7 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
           callVolData={selectedStrike !== null ? strikeData.callVol : []}
           putVolData={selectedStrike  !== null ? strikeData.putVol  : []}
           volumeBars={selectedStrike === null ? volumeBars : []}
+          showVolume={selectedStrike !== null}
           isDark={isDark}
           onRangeChange={makeColRangeHandler(col, activeChartKey)}
           syncRange={syncSource.current !== activeChartKey ? syncRange : null}
