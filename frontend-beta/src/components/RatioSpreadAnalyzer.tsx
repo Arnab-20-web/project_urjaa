@@ -2334,23 +2334,26 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
 
       {/* Header Controls - Compact Figma Style */}
       <div style={{
-        padding: '0.65rem 1rem',
-        background: cardBg,
+        padding: '0 1.25rem',
+        height: '46px',
+        background: theme === 'dark' ? '#111111' : '#ffffff',
         borderBottom: `1px solid ${cardBorder}`,
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'space-between',
-        gap: '0.75rem'
+        gap: '0.75rem',
       }}>
         {/* Left Section: Title + Instruments Selection */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.875rem', flex: 1 }}>
           {/* Title */}
           <h2 style={{
             margin: 0,
-            fontSize: '15px',
-            fontWeight: '600',
-            color: textColor,
-            whiteSpace: 'nowrap'
+            fontSize: '12px',
+            fontWeight: '700',
+            color: theme === 'dark' ? '#9ca3af' : '#6b7280',
+            whiteSpace: 'nowrap',
+            textTransform: 'uppercase',
+            letterSpacing: '0.06em',
           }}>
             Ratio Spread
           </h2>

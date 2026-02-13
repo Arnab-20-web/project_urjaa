@@ -35,10 +35,11 @@ function App() {
               zIndex: 999,
               display: 'flex',
               alignItems: 'center',
-              gap: '6px',
-              borderBottom: `1px solid ${theme === 'light' ? 'rgba(0,0,0,0.08)' : 'rgba(255,255,255,0.08)'}`,
-              background: theme === 'light' ? '#ffffff' : '#111111',
-              padding: '6px 1.5rem',
+              gap: '2px',
+              borderBottom: `1px solid ${theme === 'light' ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.07)'}`,
+              background: theme === 'light' ? '#ffffff' : '#0d0d0d',
+              padding: '0 1.5rem',
+              height: '40px',
             }}>
               {(['spread', 'ratiospread', 'exposure'] as AnalyzerTab[]).map(tab => {
                 const label = tab === 'spread' ? 'Spread Analyzer' : tab === 'ratiospread' ? 'Ratio Spread' : 'Exposure Analyzer'
@@ -48,22 +49,22 @@ function App() {
                     key={tab}
                     onClick={() => setAnalyzerTab(tab)}
                     style={{
-                      padding: '6px 14px',
+                      position: 'relative',
+                      height: '40px',
+                      padding: '0 16px',
                       fontSize: '12px',
-                      fontWeight: '500',
+                      fontWeight: isActive ? '600' : '400',
                       color: isActive
-                        ? '#ffffff'
-                        : (theme === 'light' ? '#6b7280' : '#9ca3af'),
-                      background: isActive
                         ? '#0a84ff'
-                        : (theme === 'light' ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.06)'),
-                      border: isActive
-                        ? '1px solid #0a84ff'
-                        : `1px solid ${theme === 'light' ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.1)'}`,
-                      borderRadius: '6px',
+                        : (theme === 'light' ? '#6b7280' : '#6b7280'),
+                      background: 'transparent',
+                      border: 'none',
+                      borderBottom: isActive ? '2px solid #0a84ff' : '2px solid transparent',
+                      borderRadius: 0,
                       cursor: 'pointer',
-                      transition: 'all 0.15s ease',
+                      transition: 'color 0.15s ease, border-color 0.15s ease',
                       whiteSpace: 'nowrap',
+                      letterSpacing: '0.01em',
                     }}
                   >
                     {label}
@@ -71,8 +72,8 @@ function App() {
                 )
               })}
             </div>
-            {/* Tab content — sub-components have paddingTop:50px for navbar; add 42px more for sub-tab bar */}
-            <div style={{ flex: 1, overflow: 'hidden', paddingTop: '42px' }}>
+            {/* Tab content — sub-components have paddingTop:50px for navbar; add 40px more for sub-tab bar */}
+            <div style={{ flex: 1, overflow: 'hidden', paddingTop: '40px' }}>
               {analyzerTab === 'spread' && <SpreadAnalyzer theme={theme} />}
               {analyzerTab === 'ratiospread' && <RatioSpreadAnalyzer theme={theme} />}
               {analyzerTab === 'exposure' && <ExposureAnalyzer theme={theme} />}
