@@ -232,16 +232,15 @@ function LWChart({
     spreadSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0.1 } });
     spreadSerRef.current = spreadSer;
 
-    // ── Pane 2: Volume histogram (strike mode only) ───────────────────────────
-    if (showVolume) {
-      const volSer = chart.addSeries(HistogramSeries, {
-        priceFormat: { type: 'volume' },
-        priceScaleId: 'right',
-        title: 'Volume',
-      }, 2);
-      volSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0 } });
-      volSerRef.current = volSer;
-    }
+    // ── Pane 2: Volume histogram ──────────────────────────────────────────────
+    const volSer = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: 'right',
+      title: 'Volume',
+      visible: false,
+    }, 2);
+    volSer.priceScale().applyOptions({ scaleMargins: { top: 0.1, bottom: 0 } });
+    volSerRef.current = volSer;
 
     // ── Range change broadcast ────────────────────────────────────────────────
     chart.timeScale().subscribeVisibleLogicalRangeChange((range: LogicalRange | null) => {
@@ -333,6 +332,12 @@ function LWChart({
     if (callVolData.length > 0 || putVolData.length > 0) return;
     volSerRef.current.setData(volumeBars.map(b => ({ time: b.time as Time, value: b.value, color: b.color })));
   }, [volumeBars, callVolData, putVolData]);
+
+  // ── Toggle volume pane visibility (no remount on strike change) ───────────────
+  useEffect(() => {
+    if (!volSerRef.current) return;
+    volSerRef.current.applyOptions({ visible: showVolume });
+  }, [showVolume]);
 
   // ── Apply incoming syncRange ──────────────────────────────────────────────────
   useEffect(() => {
@@ -853,14 +858,13 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
   ) => {
     const syncSource = col === 1 ? syncSourceCol1 : col === 2 ? syncSourceCol2 : syncSourceCol3;
     const syncRange  = col === 1 ? syncRangeCol1  : col === 2 ? syncRangeCol2  : syncRangeCol3;
-    const strikeKey  = chartKey + '-strike';
 
     const activeOiCallData  = selectedStrike !== null ? strikeData.callOI : oiCallData;
     const activeOiPutData   = selectedStrike !== null ? strikeData.putOI  : oiPutData;
     const activeSpreadData  = selectedStrike !== null ? precomputedStrikeSpread : spreadData;
     const activeOiTitle     = selectedStrike !== null ? `${paneTitle} — ${selectedStrike}` : paneTitle;
     const activeSpreadTitle = selectedStrike !== null ? `${selectedStrike} Spread (P−C)` : spreadTitle;
-    const activeChartKey    = selectedStrike !== null ? strikeKey + '-' + selectedStrike : chartKey;
+    const activeChartKey    = chartKey; // stable key — no remount on strike change
 
     return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', border: `1px solid ${border}`, borderRadius: '8px' }}>
