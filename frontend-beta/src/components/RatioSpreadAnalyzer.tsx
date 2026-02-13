@@ -176,6 +176,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
   const [mtmStrategyCount, setMtmStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
   const [mtmStrategyName, setMtmStrategyName] = useState<string>('Strategy 1');
+  const [mtmExitEvent, setMtmExitEvent] = useState<{ timestamp: number; kind: 'target' | 'sl' } | null>(null);
   // Pending direct-to-MTM order waiting for strategy destination selection
   const [pendingMtmOrder, setPendingMtmOrder] = useState<{
     instrument: string;
@@ -2977,6 +2978,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                 onStrategyCountChange={setMtmStrategyCount}
                 onStrategyNameChange={setMtmStrategyName}
                 spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
+                onExitEvent={setMtmExitEvent}
               />
             </div>
           )}
@@ -3025,6 +3027,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                           onStrategyCountChange={setMtmStrategyCount}
                           onStrategyNameChange={setMtmStrategyName}
                           spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
+                          onExitEvent={setMtmExitEvent}
                         />
                       </div>
                     </Panel>
@@ -3086,7 +3089,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                             >
                               ✕ Close Chart
                             </button>
-                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} />
+                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvent ?? undefined} />
                           </div>
                         </Panel>
                       </>

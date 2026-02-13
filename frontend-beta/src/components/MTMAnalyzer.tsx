@@ -72,6 +72,7 @@ interface MTMAnalyzerProps {
   onStrategyCountChange?: (count: number) => void; // Reports current number of strategy tabs
   onStrategyNameChange?: (name: string) => void; // Reports active strategy name
   spotInstrumentKeys?: string[]; // Spot index keys already subscribed by parent (e.g. ['NSE_INDEX|Nifty 50'])
+  onExitEvent?: (event: { timestamp: number; kind: 'target' | 'sl' } | null) => void; // Reports TP/SL exit event to parent for embedded chart marker
 }
 
 export default function MTMAnalyzer({
@@ -88,6 +89,7 @@ export default function MTMAnalyzer({
   onStrategyCountChange,
   onStrategyNameChange,
   spotInstrumentKeys = [],
+  onExitEvent,
 }: MTMAnalyzerProps) {
   // Theme colors
   const bgColor = theme === 'light' ? '#ffffff' : '#1a1a1a';
@@ -194,6 +196,7 @@ export default function MTMAnalyzer({
     if (v === null) {
       setTabTpslTriggeredAt(prev => { const next = [...prev]; next[activeStrategy] = null; return next; });
       setTabExitSpotPrice(prev => { const next = [...prev]; next[activeStrategy] = null; return next; });
+      onExitEvent?.(null);
     }
   };
   const activeTpslTriggeredAt = tabTpslTriggeredAt[activeStrategy] ?? null;
@@ -481,8 +484,10 @@ export default function MTMAnalyzer({
       // Mark this tab as triggered + frozen
       tabTpslTriggeredRef.current[tabIdx] = kind;
       tabFrozenRef.current[tabIdx] = true;
+      const firedAt = Date.now();
       setTabTpslTriggered(prev => { const next = [...prev]; next[tabIdx] = kind; return next; });
-      setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = Date.now(); return next; });
+      setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = firedAt; return next; });
+      onExitEvent?.({ timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl' });
       // Capture spot price at exit moment — prefer keys already subscribed by parent
       const exitStoreData = useMarketDataStore.getState().marketData;
       const exitSpotFromParent = spotInstrumentKeys.map(k => exitStoreData.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;
