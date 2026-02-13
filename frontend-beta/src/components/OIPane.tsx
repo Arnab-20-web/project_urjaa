@@ -329,9 +329,13 @@ function LWChart({
   // ── Apply incoming syncRange ──────────────────────────────────────────────────
   useEffect(() => {
     if (!chartRef.current || !syncRange) return;
-    isSyncingRef.current = true;
-    chartRef.current.timeScale().setVisibleRange({ from: syncRange.from as Time, to: syncRange.to as Time });
-    setTimeout(() => { isSyncingRef.current = false; }, 300);
+    try {
+      const ts = chartRef.current.timeScale();
+      if (!ts) return;
+      isSyncingRef.current = true;
+      ts.setVisibleRange({ from: syncRange.from as Time, to: syncRange.to as Time });
+      setTimeout(() => { isSyncingRef.current = false; }, 300);
+    } catch { /* chart may be mid-remount */ }
   }, [syncRange]);
 
   return (
