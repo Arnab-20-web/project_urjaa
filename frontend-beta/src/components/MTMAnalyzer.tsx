@@ -173,17 +173,18 @@ export default function MTMAnalyzer({
   const bgNotifIdRef = useRef(0);
 
   // ── Toast notification system ─────────────────────────────────────────────
-  type ToastKind = 'buy' | 'sell' | 'delete' | 'target_set' | 'target_clear' | 'sl_set' | 'sl_clear' | 'info';
-  interface Toast { id: number; kind: ToastKind; title: string; sub: string; exiting: boolean; }
+  type ToastKind = 'buy' | 'sell' | 'delete' | 'target_set' | 'target_clear' | 'sl_set' | 'sl_clear' | 'info' | 'tp_hit' | 'sl_hit';
+  interface Toast { id: number; kind: ToastKind; title: string; sub: string; exiting: boolean; pnl?: number; tabName?: string; }
   const [toasts, setToasts] = useState<Toast[]>([]);
   const toastIdRef = useRef(0);
 
-  const pushToast = useCallback((kind: ToastKind, title: string, sub: string) => {
+  const pushToast = useCallback((kind: ToastKind, title: string, sub: string, extra?: { pnl?: number; tabName?: string }) => {
     const id = ++toastIdRef.current;
-    setToasts(prev => [...prev, { id, kind, title, sub, exiting: false }]);
-    // Start exit animation after 2.8 s, remove after 3.2 s
-    setTimeout(() => setToasts(prev => prev.map(t => t.id === id ? { ...t, exiting: true } : t)), 2800);
-    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), 3200);
+    const duration = (kind === 'tp_hit' || kind === 'sl_hit') ? 5800 : 2800;
+    const removeDuration = duration + 400;
+    setToasts(prev => [...prev, { id, kind, title, sub, exiting: false, ...extra }]);
+    setTimeout(() => setToasts(prev => prev.map(t => t.id === id ? { ...t, exiting: true } : t)), duration);
+    setTimeout(() => setToasts(prev => prev.filter(t => t.id !== id)), removeDuration);
   }, []);
 
   // Convenience accessors for the active tab
@@ -523,12 +524,19 @@ export default function MTMAnalyzer({
       const exitSpot = exitSpotFromParent > 0 ? exitSpotFromParent : (exitFallbackKey ? (exitStoreData.get(exitFallbackKey)?.ltp ?? null) : null);
       if (exitSpot) setTabExitSpotPrice(prev => { const next = [...prev]; next[tabIdx] = exitSpot; return next; });
 
-      // If it's a background tab, push a notification so user gets alerted
+      // Fire a top alert toast for every tab hit (active or background)
+      const hitTabName = strategyNames[tabIdx] ?? `Strategy ${tabIdx + 1}`;
+      if (kind === 'TP') {
+        pushToast('tp_hit', 'Target Hit!', hitTabName, { pnl: currentPnL, tabName: hitTabName });
+      } else {
+        pushToast('sl_hit', 'Stop Loss Triggered', hitTabName, { pnl: currentPnL, tabName: hitTabName });
+      }
+      // If it's a background tab, also push inline notification so user can switch
       if (tabIdx !== activeStrategyRef.current) {
         setBgNotifications(prev => [...prev, {
           id: ++bgNotifIdRef.current,
           tabIdx,
-          tabName: strategyNames[tabIdx] ?? `Strategy ${tabIdx + 1}`,
+          tabName: hitTabName,
           kind,
           pnl: currentPnL,
         }]);
@@ -840,12 +848,115 @@ export default function MTMAnalyzer({
           from { width: 100%; }
           to   { width: 0%; }
         }
+        @keyframes mtm-alert-in {
+          from { opacity: 0; transform: translateX(-50%) translateY(-120%); }
+          to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+        }
+        @keyframes mtm-alert-out {
+          from { opacity: 1; transform: translateX(-50%) translateY(0); }
+          to   { opacity: 0; transform: translateX(-50%) translateY(-120%); }
+        }
+        @keyframes mtm-alert-progress {
+          from { width: 100%; }
+          to   { width: 0%; }
+        }
+        @keyframes mtm-alert-pulse {
+          0%,100% { box-shadow: 0 0 0 0 var(--alert-glow); }
+          50%      { box-shadow: 0 0 24px 6px var(--alert-glow); }
+        }
       `}</style>
+
+      {/* ── Top-center broker-style alerts for TP/SL hits ── */}
+      <div style={{
+        position: 'fixed', top: '24px', left: '50%', transform: 'translateX(-50%)',
+        zIndex: 999999, display: 'flex', flexDirection: 'column', gap: '12px',
+        alignItems: 'center', pointerEvents: 'none',
+      }}>
+        {toasts.filter(t => t.kind === 'tp_hit' || t.kind === 'sl_hit').map(toast => {
+          const isTP = toast.kind === 'tp_hit';
+          const mainColor  = isTP ? '#f97316' : '#eab308';
+          const bgGlass    = isTP ? 'rgba(249,115,22,0.10)' : 'rgba(234,179,8,0.10)';
+          const borderCol  = isTP ? 'rgba(249,115,22,0.55)' : 'rgba(234,179,8,0.55)';
+          const glowColor  = isTP ? 'rgba(249,115,22,0.4)' : 'rgba(234,179,8,0.4)';
+          const pnlColor   = toast.pnl !== undefined ? (toast.pnl >= 0 ? '#10b981' : '#ef4444') : mainColor;
+          const pnlSign    = toast.pnl !== undefined ? (toast.pnl >= 0 ? '+' : '') : '';
+          const pnlDisplay = toast.pnl !== undefined
+            ? (Math.abs(toast.pnl) >= 1000 ? `${pnlSign}₹${(toast.pnl / 1000).toFixed(2)}k` : `${pnlSign}₹${toast.pnl.toFixed(2)}`)
+            : '';
+          return (
+            <div key={toast.id} style={{
+              pointerEvents: 'all',
+              position: 'relative',
+              display: 'flex', alignItems: 'center', gap: '14px',
+              minWidth: '340px', maxWidth: '440px',
+              padding: '14px 18px 14px 14px',
+              borderRadius: '14px',
+              background: theme === 'dark' ? 'rgba(12,12,16,0.97)' : 'rgba(255,255,255,0.98)',
+              border: `1.5px solid ${borderCol}`,
+              backdropFilter: 'blur(20px)',
+              ['--alert-glow' as any]: glowColor,
+              animation: toast.exiting
+                ? `mtm-alert-out 0.4s cubic-bezier(.4,0,.6,1) forwards`
+                : `mtm-alert-in 0.4s cubic-bezier(.2,.8,.4,1) forwards, mtm-alert-pulse 1.8s ease-in-out 0.4s 2`,
+            }}>
+              {/* Left accent bar */}
+              <div style={{
+                position: 'absolute', left: 0, top: 0, bottom: 0, width: '4px',
+                borderRadius: '14px 0 0 14px', background: mainColor,
+              }} />
+              {/* Icon */}
+              <div style={{
+                width: '44px', height: '44px', borderRadius: '12px', flexShrink: 0,
+                background: bgGlass, border: `1.5px solid ${borderCol}`,
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                fontSize: '22px', lineHeight: 1, marginLeft: '6px',
+              }}>
+                {isTP ? '🎯' : '🛑'}
+              </div>
+              {/* Text */}
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '15px', fontWeight: '800', color: mainColor, letterSpacing: '0.3px' }}>
+                    {isTP ? 'TARGET HIT' : 'STOP LOSS HIT'}
+                  </span>
+                  <span style={{ fontSize: '11px', fontWeight: '600', color: theme === 'dark' ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.4)', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
+                    {toast.tabName}
+                  </span>
+                </div>
+                {pnlDisplay && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
+                    <span style={{ fontSize: '11px', color: theme === 'dark' ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.4)' }}>P&amp;L</span>
+                    <span style={{ fontSize: '16px', fontWeight: '800', color: pnlColor, fontVariantNumeric: 'tabular-nums', letterSpacing: '-0.3px' }}>
+                      {pnlDisplay}
+                    </span>
+                    <span style={{ fontSize: '10px', color: theme === 'dark' ? 'rgba(255,255,255,0.3)' : 'rgba(0,0,0,0.3)' }}>All positions frozen</span>
+                  </div>
+                )}
+              </div>
+              {/* Close */}
+              <button
+                onClick={() => setToasts(prev => prev.filter(t => t.id !== toast.id))}
+                style={{ background: 'transparent', border: 'none', color: theme === 'dark' ? 'rgba(255,255,255,0.4)' : 'rgba(0,0,0,0.35)', cursor: 'pointer', fontSize: '18px', lineHeight: 1, padding: '0 2px', flexShrink: 0 }}
+              >×</button>
+              {/* Progress bar */}
+              <div style={{ position: 'absolute', bottom: 0, left: 0, right: 0, height: '3px', borderRadius: '0 0 14px 14px', overflow: 'hidden' }}>
+                <div style={{
+                  height: '100%', background: mainColor,
+                  animation: toast.exiting ? 'none' : 'mtm-alert-progress 6s linear forwards',
+                  width: toast.exiting ? '0%' : undefined,
+                }} />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* ── Bottom-right order/action toasts ── */}
       <div style={{
         position: 'fixed', bottom: '24px', right: '24px', zIndex: 99999,
         display: 'flex', flexDirection: 'column', gap: '10px', pointerEvents: 'none',
       }}>
-        {toasts.map(toast => {
+        {toasts.filter(t => t.kind !== 'tp_hit' && t.kind !== 'sl_hit').map(toast => {
           const cfg: Record<string, { color: string; bg: string; border: string; icon: string }> = {
             buy:          { color: '#10b981', bg: 'rgba(16,185,129,0.12)',  border: 'rgba(16,185,129,0.4)',  icon: '↑' },
             sell:         { color: '#ef4444', bg: 'rgba(239,68,68,0.12)',   border: 'rgba(239,68,68,0.4)',   icon: '↓' },
