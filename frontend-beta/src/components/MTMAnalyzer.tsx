@@ -548,6 +548,7 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
+    const liveLTPBuy = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey)?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
       instrument: orderDialogData.instrument,
@@ -559,8 +560,8 @@ export default function MTMAnalyzer({
       optionType: orderDialogData.optionType as 'CE' | 'PE',
       transactionType: 'BUY',
       entryLTP: entryPrice,
-      currentLTP: entryPrice,
-      pnl: 0,
+      currentLTP: liveLTPBuy,
+      pnl: (liveLTPBuy - entryPrice) * totalQty,
       entryDateTime: entryDateTime,
       entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
     };
@@ -590,6 +591,7 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
+    const liveLTPSell = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey)?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
       instrument: orderDialogData.instrument,
@@ -601,8 +603,8 @@ export default function MTMAnalyzer({
       optionType: orderDialogData.optionType as 'CE' | 'PE',
       transactionType: 'SELL',
       entryLTP: entryPrice,
-      currentLTP: entryPrice,
-      pnl: 0,
+      currentLTP: liveLTPSell,
+      pnl: (entryPrice - liveLTPSell) * totalQty,
       entryDateTime: entryDateTime,
       entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
     };

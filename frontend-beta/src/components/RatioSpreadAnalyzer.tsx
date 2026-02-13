@@ -311,22 +311,30 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
           })
         );
 
-        const newPositions: MTMPosition[] = results.map(({ item, entryLTP, entrySpotPrice, entryDateTime }, i) => ({
-          id: `${now}-${i}-${Math.random()}`,
-          instrument: item.instrument,
-          instrumentKey: item.instrumentKey,
-          strike: item.strike,
-          lotSize: item.lots,
-          totalQty: item.lots * item.lotSize,
-          expiry: item.expiry,
-          optionType: item.optionType,
-          transactionType: item.transactionType,
-          entryLTP,
-          currentLTP: entryLTP,
-          pnl: 0,
-          entryDateTime: entryDateTime ?? now,
-          entrySpotPrice,
-        }));
+        const newPositions: MTMPosition[] = results.map(({ item, entryLTP, entrySpotPrice, entryDateTime }, i) => {
+          const storeDataNow = useMarketDataStore.getState().marketData;
+          const currentLTP = storeDataNow.get(item.instrumentKey)?.ltp ?? entryLTP;
+          const qty = item.lots * item.lotSize;
+          const pnl = item.transactionType === 'BUY'
+            ? (currentLTP - entryLTP) * qty
+            : (entryLTP - currentLTP) * qty;
+          return {
+            id: `${now}-${i}-${Math.random()}`,
+            instrument: item.instrument,
+            instrumentKey: item.instrumentKey,
+            strike: item.strike,
+            lotSize: item.lots,
+            totalQty: qty,
+            expiry: item.expiry,
+            optionType: item.optionType,
+            transactionType: item.transactionType,
+            entryLTP,
+            currentLTP,
+            pnl,
+            entryDateTime: entryDateTime ?? now,
+            entrySpotPrice,
+          };
+        });
 
         setPendingExternal({ positions: newPositions, strategyIndex });
         setShowMTMAnalyzer(true);
@@ -2028,6 +2036,12 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
     const finalEntryDateTime = pendingMtmOrder.entryDateTime ?? now;
     const finalEntryLTP = (pendingMtmOrder.histLtp && pendingMtmOrder.histLtp > 0) ? pendingMtmOrder.histLtp : pendingMtmOrder.ltp;
+    // Use the freshest live LTP from market data store for currentLTP
+    const liveLTP = storeData.get(pendingMtmOrder.instrumentKey)?.ltp ?? pendingMtmOrder.ltp;
+    const qty = pendingMtmOrder.totalQty;
+    const initialPnl = pendingMtmOrder.transactionType === 'BUY'
+      ? (liveLTP - finalEntryLTP) * qty
+      : (finalEntryLTP - liveLTP) * qty;
     const position: MTMPosition = {
       id: `${now}-${Math.random()}`,
       instrument: pendingMtmOrder.instrument,
@@ -2039,8 +2053,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       optionType: pendingMtmOrder.optionType as 'CE' | 'PE',
       transactionType: pendingMtmOrder.transactionType,
       entryLTP: finalEntryLTP,
-      currentLTP: pendingMtmOrder.ltp,
-      pnl: 0,
+      currentLTP: liveLTP,
+      pnl: initialPnl,
       entryDateTime: finalEntryDateTime,
       entrySpotPrice,
     };
