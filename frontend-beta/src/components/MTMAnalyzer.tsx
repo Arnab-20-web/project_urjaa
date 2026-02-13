@@ -72,7 +72,8 @@ interface MTMAnalyzerProps {
   onStrategyCountChange?: (count: number) => void; // Reports current number of strategy tabs
   onStrategyNameChange?: (name: string) => void; // Reports active strategy name
   spotInstrumentKeys?: string[]; // Spot index keys already subscribed by parent (e.g. ['NSE_INDEX|Nifty 50'])
-  onExitEvent?: (event: { timestamp: number; kind: 'target' | 'sl' } | null) => void; // Reports TP/SL exit event to parent for embedded chart marker
+  onExitEvent?: (event: { tabIdx: number; timestamp: number; kind: 'target' | 'sl' } | null) => void; // Reports TP/SL exit event to parent for embedded chart marker
+  onActiveStrategyChange?: (idx: number) => void; // Reports active tab index to parent
 }
 
 export default function MTMAnalyzer({
@@ -90,6 +91,7 @@ export default function MTMAnalyzer({
   onStrategyNameChange,
   spotInstrumentKeys = [],
   onExitEvent,
+  onActiveStrategyChange,
 }: MTMAnalyzerProps) {
   // Theme colors
   const bgColor = theme === 'light' ? '#ffffff' : '#1a1a1a';
@@ -259,6 +261,16 @@ export default function MTMAnalyzer({
           setTabSL(parsed.tabSL);
           setGlobalSLDraft(parsed.tabSL[0] > 0 ? String(parsed.tabSL[0]) : '');
         }
+        if (parsed.tabTpslTriggered && Array.isArray(parsed.tabTpslTriggered)) {
+          setTabTpslTriggered(parsed.tabTpslTriggered);
+          tabTpslTriggeredRef.current = [...parsed.tabTpslTriggered];
+        }
+        if (parsed.tabTpslTriggeredAt && Array.isArray(parsed.tabTpslTriggeredAt)) {
+          setTabTpslTriggeredAt(parsed.tabTpslTriggeredAt);
+        }
+        if (parsed.tabFrozen && Array.isArray(parsed.tabFrozen)) {
+          tabFrozenRef.current = [...parsed.tabFrozen];
+        }
       } catch {
         // fallback: try legacy single-strategy format
         const legacy = localStorage.getItem('mtm-analyzer-positions');
@@ -278,7 +290,18 @@ export default function MTMAnalyzer({
     }
   }, []);
 
-  // Sync all strategy positions + TP/SL to localStorage
+  // After mount, re-notify parent of any persisted exit events so embedded chart restores markers
+  useEffect(() => {
+    tabTpslTriggered.forEach((kind, tabIdx) => {
+      const ts = tabTpslTriggeredAt[tabIdx];
+      if (kind && ts) {
+        onExitEvent?.({ tabIdx, timestamp: ts, kind: kind === 'TP' ? 'target' : 'sl' });
+      }
+    });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []); // run once on mount only
+
+  // Sync all strategy positions + TP/SL + exit state to localStorage
   useEffect(() => {
     const hasAny = strategyPositions.some(sp => sp.length > 0);
     if (hasAny) {
@@ -287,6 +310,9 @@ export default function MTMAnalyzer({
         names: strategyNames,
         tabTP,
         tabSL,
+        tabTpslTriggered,
+        tabTpslTriggeredAt,
+        tabFrozen: tabFrozenRef.current,
       }));
     } else {
       localStorage.removeItem('mtm-analyzer-strategy-data');
@@ -297,7 +323,8 @@ export default function MTMAnalyzer({
     if (onStrategyNameChange) {
       onStrategyNameChange(strategyNames[activeStrategy] ?? '');
     }
-  }, [strategyPositions, strategyNames, tabTP, tabSL, activeStrategy, onPositionsChange, onStrategyNameChange]);
+    onActiveStrategyChange?.(activeStrategy);
+  }, [strategyPositions, strategyNames, tabTP, tabSL, tabTpslTriggered, tabTpslTriggeredAt, activeStrategy, onPositionsChange, onStrategyNameChange, onActiveStrategyChange]);
 
   // Show order dialog when orderData prop changes
   useEffect(() => {
@@ -487,7 +514,7 @@ export default function MTMAnalyzer({
       const firedAt = Date.now();
       setTabTpslTriggered(prev => { const next = [...prev]; next[tabIdx] = kind; return next; });
       setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = firedAt; return next; });
-      onExitEvent?.({ timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl' });
+      onExitEvent?.({ tabIdx, timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl' });
       // Capture spot price at exit moment — prefer keys already subscribed by parent
       const exitStoreData = useMarketDataStore.getState().marketData;
       const exitSpotFromParent = spotInstrumentKeys.map(k => exitStoreData.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;

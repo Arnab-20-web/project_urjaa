@@ -445,7 +445,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
                 }
               } catch { /* ignore */ }
 
-              const exitColor = kind === 'target' ? '#10b981' : kind === 'sl' ? '#ef4444' : '#f59e0b';
+              const exitColor = kind === 'target' ? '#f97316' : kind === 'sl' ? '#eab308' : '#f59e0b';
               const exitText = kind === 'target' ? 'Target Hit' : kind === 'sl' ? 'SL Triggered' : 'Exited';
               const exitMarkerObj = {
                 time: snappedExitTs as any,
@@ -603,7 +603,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
       const exitTs = Math.floor(exitEvent.timestamp / 1000);
       const snappedTs = Math.floor(exitTs / 60) * 60;
-      const exitColor = exitEvent.kind === 'target' ? '#10b981' : exitEvent.kind === 'sl' ? '#ef4444' : '#f59e0b';
+      const exitColor = exitEvent.kind === 'target' ? '#f97316' : exitEvent.kind === 'sl' ? '#eab308' : '#f59e0b';
       const exitText = exitEvent.kind === 'target' ? 'Target Hit' : exitEvent.kind === 'sl' ? 'SL Triggered' : 'Exited';
 
       // Update markers for every visible MTM series using saved entry markers + new exit marker

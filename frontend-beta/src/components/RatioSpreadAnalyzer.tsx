@@ -176,7 +176,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
   const [mtmStrategyCount, setMtmStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
   const [mtmStrategyName, setMtmStrategyName] = useState<string>('Strategy 1');
-  const [mtmExitEvent, setMtmExitEvent] = useState<{ timestamp: number; kind: 'target' | 'sl' } | null>(null);
+  const [mtmActiveStrategy, setMtmActiveStrategy] = useState<number>(0);
+  const [mtmExitEvents, setMtmExitEvents] = useState<({ timestamp: number; kind: 'target' | 'sl' } | null)[]>([]);
   // Pending direct-to-MTM order waiting for strategy destination selection
   const [pendingMtmOrder, setPendingMtmOrder] = useState<{
     instrument: string;
@@ -2978,7 +2979,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                 onStrategyCountChange={setMtmStrategyCount}
                 onStrategyNameChange={setMtmStrategyName}
                 spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
-                onExitEvent={setMtmExitEvent}
+                onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind }; } else { next.fill(null); } return next; })}
+                onActiveStrategyChange={setMtmActiveStrategy}
               />
             </div>
           )}
@@ -3027,7 +3029,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                           onStrategyCountChange={setMtmStrategyCount}
                           onStrategyNameChange={setMtmStrategyName}
                           spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
-                          onExitEvent={setMtmExitEvent}
+                          onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind }; } else { next.fill(null); } return next; })}
+                          onActiveStrategyChange={setMtmActiveStrategy}
                         />
                       </div>
                     </Panel>
@@ -3089,7 +3092,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                             >
                               ✕ Close Chart
                             </button>
-                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvent ?? undefined} />
+                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvents[mtmActiveStrategy] ?? undefined} />
                           </div>
                         </Panel>
                       </>
