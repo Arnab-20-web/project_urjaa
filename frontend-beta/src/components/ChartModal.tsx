@@ -408,13 +408,37 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
               : [];
 
           if (relevantPositions.length > 0) {
+            // Get the data range of this series so we can clamp marker timestamps
+            let seriesFirstTs = 0;
+            let seriesLastTs = Infinity;
+            try {
+              const sd = newSeries.data();
+              if (sd.length > 0) {
+                seriesFirstTs = sd[0].time as number;
+                seriesLastTs = sd[sd.length - 1].time as number;
+              }
+            } catch { /* ignore */ }
+
             const entryMarkers: any[] = relevantPositions.map(pos => {
               const entryTs = Math.floor(pos.entryDateTime / 1000);
               // Snap to nearest minute candle timestamp
-              const snappedTs = Math.floor(entryTs / 60) * 60;
+              const originalTs = Math.floor(entryTs / 60) * 60;
+              // Clamp to series data range — lightweight-charts silently drops out-of-range markers.
+              // Find the nearest candle in the series at or after originalTs for precise placement.
+              let snappedTs = originalTs;
+              if (seriesFirstTs > 0 && snappedTs < seriesFirstTs) {
+                // Entry is before current data range — find nearest candle >= originalTs
+                try {
+                  const sd = newSeries.data() as Array<{ time: number; value: number }>;
+                  const nearest = sd.find(d => (d.time as number) >= originalTs);
+                  snappedTs = nearest ? (nearest.time as number) : seriesFirstTs;
+                } catch { snappedTs = seriesFirstTs; }
+              }
+              if (seriesLastTs < Infinity && snappedTs > seriesLastTs) snappedTs = seriesLastTs;
               const isBuy = pos.transactionType === 'BUY';
               return {
                 time: snappedTs as any,
+                _originalTime: originalTs, // preserve for re-clamping on prepend
                 position: (isBuy ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
                 color: isBuy ? '#22c55e' : '#ef4444',
                 shape: (isBuy ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
@@ -594,6 +618,35 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
             .sort((a, b) => (a.time as number) - (b.time as number));
 
           existingSeries.setData(deduplicatedData);
+
+          // After setData, markers are lost — rebuild them from saved entry + exit markers.
+          // Re-clamp entry markers now that the series has more historical data.
+          const newFirstTs = deduplicatedData.length > 0 ? (deduplicatedData[0].time as number) : 0;
+          const newLastTs = deduplicatedData.length > 0 ? (deduplicatedData[deduplicatedData.length - 1].time as number) : Infinity;
+          const savedEntry = dynamicEntryMarkersRefs.current.get(seriesInfo.label) ?? [];
+          // Re-clamp entry markers using original timestamp (not previously clamped value)
+          const reclampedEntry = savedEntry.map((m: any) => {
+            const originalTs: number = m._originalTime ?? (m.time as number);
+            let t = originalTs;
+            if (newFirstTs > 0 && t < newFirstTs) {
+              // Find nearest candle >= originalTs in new data
+              const nearest = deduplicatedData.find((d: any) => (d.time as number) >= originalTs);
+              t = nearest ? (nearest.time as number) : newFirstTs;
+            }
+            if (newLastTs < Infinity && t > newLastTs) t = newLastTs;
+            return { ...m, time: t as any, _originalTime: originalTs };
+          });
+          dynamicEntryMarkersRefs.current.set(seriesInfo.label, reclampedEntry);
+          const exitMarker = dynamicExitMarkersRefs.current.get(seriesInfo.label) ?? null;
+          const allMarkers = exitMarker ? [...reclampedEntry, exitMarker] : [...reclampedEntry];
+          allMarkers.sort((a: any, b: any) => (a.time as number) - (b.time as number));
+          const existingPlugin = dynamicMarkersRefs.current.get(seriesInfo.label);
+          if (existingPlugin && typeof existingPlugin.setMarkers === 'function') {
+            existingPlugin.setMarkers(allMarkers);
+          } else if (allMarkers.length > 0) {
+            const markersPlugin = createSeriesMarkers(existingSeries, allMarkers);
+            dynamicMarkersRefs.current.set(seriesInfo.label, markersPlugin);
+          }
         }
       });
       console.log('✅ Prepended dynamic series data with deduplication');
@@ -665,19 +718,34 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       const newMarkers: { label: string; marker: any }[] = [];
       newPositions.forEach(pos => {
         const entryTs = Math.floor(pos.entryDateTime / 1000);
-        const snappedTs = Math.floor(entryTs / 60) * 60;
+        const originalTs = Math.floor(entryTs / 60) * 60;
         const isBuy = pos.transactionType === 'BUY';
-        const marker = {
-          time: snappedTs as any,
-          position: (isBuy ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
-          color: isBuy ? '#22c55e' : '#ef4444',
-          shape: (isBuy ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
-          text: `${pos.transactionType} ${pos.strike}${pos.optionType}`,
-          size: 1.5,
-        };
         // Add to every MTM series whose label matches this position's instrument
         // (per-instrument series) or to the Total MTM series
-        dynamicSeriesRefs.current.forEach((_, label) => {
+        dynamicSeriesRefs.current.forEach((series, label) => {
+          // Clamp marker to series data range, snapping to nearest candle >= entry time
+          let clampedTs = originalTs;
+          try {
+            const sd = series.data() as Array<{ time: number; value: number }>;
+            if (sd.length > 0) {
+              const firstTs = sd[0].time as number;
+              const lastTs = sd[sd.length - 1].time as number;
+              if (clampedTs < firstTs) {
+                const nearest = sd.find(d => (d.time as number) >= originalTs);
+                clampedTs = nearest ? (nearest.time as number) : firstTs;
+              }
+              if (clampedTs > lastTs) clampedTs = lastTs;
+            }
+          } catch { /* ignore */ }
+          const marker = {
+            time: clampedTs as any,
+            _originalTime: originalTs, // preserve for re-clamping on prepend
+            position: (isBuy ? 'belowBar' : 'aboveBar') as 'belowBar' | 'aboveBar',
+            color: isBuy ? '#22c55e' : '#ef4444',
+            shape: (isBuy ? 'arrowUp' : 'arrowDown') as 'arrowUp' | 'arrowDown',
+            text: `${pos.transactionType} ${pos.strike}${pos.optionType}`,
+            size: 1.5,
+          };
           const instrumentMatch =
             label.match(/^(.+?)\s+MTM\s+\(\d+ pos\)$/) ||
             label.match(/^.+\s+—\s+(.+?)\s+MTM$/);
