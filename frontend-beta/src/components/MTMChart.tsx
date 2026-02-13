@@ -482,6 +482,14 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
   // If the chart isn't open yet, auto-open it so the exit is visible.
   const exitEventTimestamp = exitEvent?.timestamp ?? null;
   const exitEventKind = exitEvent?.kind ?? null;
+
+  // Clear exit marker when SL/TP is reset (exitEvent becomes null)
+  useEffect(() => {
+    if (exitEventTimestamp !== null) return; // only act when cleared
+    if (!embedded) return;
+    chartRef.current?.clearExitMarker();
+  }, [exitEventTimestamp, embedded]);
+
   useEffect(() => {
     if (!exitEventTimestamp || !exitEventKind) return;
 

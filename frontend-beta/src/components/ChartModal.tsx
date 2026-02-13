@@ -40,6 +40,7 @@ export interface ChartModalRef {
   prependDynamicSeries: (seriesData: DynamicSeriesData[]) => void;
   toggleDynamicSeries: (label: string, visible: boolean) => void;
   addExitMarker: (exitEvent: { timestamp: number; kind: 'target' | 'sl' | 'exit' }) => void;
+  clearExitMarker: () => void;
   addEntryMarkers: (newPositions: PositionMetadata[]) => void;
 }
 
@@ -700,6 +701,19 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
         } else {
           const markersPlugin = createSeriesMarkers(series, allMarkers);
           dynamicMarkersRefs.current.set(label, markersPlugin);
+        }
+      });
+    },
+
+    clearExitMarker: () => {
+      // Remove the stored exit marker from every series and re-render with entry markers only
+      dynamicExitMarkersRefs.current.clear();
+      dynamicSeriesRefs.current.forEach((_series, label) => {
+        const entryMarkers = dynamicEntryMarkersRefs.current.get(label) ?? [];
+        if (entryMarkers.length === 0) return;
+        const existingPlugin = dynamicMarkersRefs.current.get(label);
+        if (existingPlugin && typeof existingPlugin.setMarkers === 'function') {
+          existingPlugin.setMarkers([...entryMarkers].sort((a, b) => (a.time as number) - (b.time as number)));
         }
       });
     },
