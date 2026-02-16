@@ -253,6 +253,16 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
   const [spotChartPrevTimestamp, setSpotChartPrevTimestamp] = useState<number | null>(null);
   const [isLoadingMoreCandles, setIsLoadingMoreCandles] = useState<boolean>(false);
 
+  // Track active chart context for infinite scroll on straddle/spread charts
+  const chartContextRef = useRef<{
+    type: 'spot' | 'straddle' | 'spread';
+    callKey?: string;
+    putKey?: string;
+    nearKey?: string;
+    farKey?: string;
+    prevTimestamp: number | null;
+  }>({ type: 'spot', prevTimestamp: null });
+
   // Store market data by expiry for calendar view
   // Map structure: { expiry -> { strike -> { call_ltp, call_iv, put_ltp, put_iv } } }
   const [expiryDataMap, setExpiryDataMap] = useState<Map<string, Map<number, any>>>(new Map());
@@ -2205,47 +2215,69 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
 
         
 
-        // Fetch historical data for both expiries (near and far)
-        // Use intraday API if checkbox is checked, otherwise use historical API
-        const apiEndpoint = useIntradayChart ? '/api/intraday-data' : '/api/historical-data';
-        
+        // Fetch candle data using public-candles API
+        const today = new Date();
+        today.setHours(23, 59, 59, 999);
+        const spreadFromMs = today.getTime();
+
         const [nearResponse, farResponse] = await Promise.all([
-          fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(nearInstrumentKey)}&interval=1&unit=minutes`),
-          fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(farInstrumentKey)}&interval=1&unit=minutes`)
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(nearInstrumentKey)}&interval=I1&from=${spreadFromMs}&limit=500`),
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(farInstrumentKey)}&interval=I1&from=${spreadFromMs}&limit=500`)
         ]);
 
         const nearData = await nearResponse.json();
         const farData = await farResponse.json();
 
-        
+        // public-candles returns: { success, data: { data: { candles, meta } } } or { success, data: { candles, meta } }
+        let nearCandles = nearData.data?.data?.candles || nearData.data?.candles || [];
+        let farCandles = farData.data?.data?.candles || farData.data?.candles || [];
 
-        if (nearData.success && nearData.data && Array.isArray(nearData.data) &&
-            farData.success && farData.data && Array.isArray(farData.data)) {
+        // Fetch previous day data
+        const spreadPrevTimestamp = nearData.data?.data?.meta?.prevTimestamp || nearData.data?.meta?.prevTimestamp
+          || farData.data?.data?.meta?.prevTimestamp || farData.data?.meta?.prevTimestamp;
+
+        let spreadScrollPrev: number | null = null;
+        if (spreadPrevTimestamp) {
+          const [nearPrevResponse, farPrevResponse] = await Promise.all([
+            fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(nearInstrumentKey)}&interval=I1&from=${spreadPrevTimestamp}&limit=500`),
+            fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(farInstrumentKey)}&interval=I1&from=${spreadPrevTimestamp}&limit=500`)
+          ]);
+          const nearPrevData = await nearPrevResponse.json();
+          const farPrevData = await farPrevResponse.json();
+          const prevNearCandles = nearPrevData.data?.data?.candles || nearPrevData.data?.candles || [];
+          const prevFarCandles = farPrevData.data?.data?.candles || farPrevData.data?.candles || [];
+          // Capture deeper prevTimestamp for infinite scroll
+          spreadScrollPrev = nearPrevData.data?.data?.meta?.prevTimestamp || nearPrevData.data?.meta?.prevTimestamp
+            || farPrevData.data?.data?.meta?.prevTimestamp || farPrevData.data?.meta?.prevTimestamp || null;
+          if (prevNearCandles.length > 0) nearCandles = [...prevNearCandles, ...nearCandles];
+          if (prevFarCandles.length > 0) farCandles = [...prevFarCandles, ...farCandles];
+        }
+
+        // Store chart context for infinite scroll
+        chartContextRef.current = {
+          type: 'spread',
+          nearKey: nearInstrumentKey,
+          farKey: farInstrumentKey,
+          prevTimestamp: spreadScrollPrev ?? spreadPrevTimestamp ?? null
+        };
+
+        if (nearCandles.length > 0 && farCandles.length > 0) {
 
           // Create maps for timestamp -> LTP for both expiries
+          // public-candles timestamps are in milliseconds
           const nearLTPMap = new Map<number, number>();
           const farLTPMap = new Map<number, number>();
 
-          nearData.data.forEach((item: any, index: number) => {
-            const timestamp = new Date(item[0]).getTime() / 1000;
+          nearCandles.forEach((item: any) => {
+            const timestamp = Math.floor(item[0] / 1000);
             const ltp = item[4]; // Close price at index 4
             nearLTPMap.set(timestamp, ltp);
-
-            // Log first few items for debugging
-            if (index < 3) {
-              
-            }
           });
 
-          farData.data.forEach((item: any, index: number) => {
-            const timestamp = new Date(item[0]).getTime() / 1000;
+          farCandles.forEach((item: any) => {
+            const timestamp = Math.floor(item[0] / 1000);
             const ltp = item[4]; // Close price at index 4
             farLTPMap.set(timestamp, ltp);
-
-            // Log first few items for debugging
-            if (index < 3) {
-              
-            }
           });
 
           
@@ -2315,10 +2347,7 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
           );
           chartRef.current?.show();
         } else {
-          console.error('❌ Historical data fetch failed or invalid:', {
-            nearDataSuccess: nearData.success,
-            farDataSuccess: farData.success
-          });
+          console.error('❌ No candle data found for spread chart');
         }
       } catch (error) {
         console.error('Failed to fetch spread chart data:', error);
@@ -2354,13 +2383,14 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
       // Wait for instrument keys
       const { callInstrumentKey, putInstrumentKey } = await instrumentKeysPromise;
 
-      // Fetch OHLC data for both call and put options (1 minute interval)
-      // Use intraday API if checkbox is checked, otherwise use historical API
-      const apiEndpoint = useIntradayChart ? '/api/intraday-data' : '/api/historical-data';
+      // Fetch candle data using public-candles API (no auth required)
+      const today = new Date();
+      today.setHours(23, 59, 59, 999);
+      const fromMs = today.getTime();
 
       const [callResponse, putResponse] = await Promise.all([
-        fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(callInstrumentKey)}&interval=1&unit=minutes`),
-        fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(putInstrumentKey)}&interval=1&unit=minutes`)
+        fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(callInstrumentKey)}&interval=I1&from=${fromMs}&limit=500`),
+        fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(putInstrumentKey)}&interval=I1&from=${fromMs}&limit=500`)
       ]);
 
       const callData = await callResponse.json();
@@ -2368,105 +2398,95 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
 
       console.log('📊 First API Response - Call Data:', callData);
       console.log('📊 First API Response - Put Data:', putData);
-      console.log('📊 Call Data Structure Check:');
-      console.log('  - callData.success:', callData.success);
-      console.log('  - callData.data:', callData.data);
-      console.log('  - callData.data?.meta:', callData.data?.meta);
-      console.log('  - callData.data?.meta?.prevTimestamp:', callData.data?.meta?.prevTimestamp);
-      console.log('📊 Full callData.data object:', JSON.stringify(callData.data, null, 2));
 
-      // Prepare arrays to hold combined candles
-      let allCallCandles: any[] = [];
-      let allPutCandles: any[] = [];
+      // public-candles returns: { success, data: { data: { candles, meta }, ... } } or { success, data: { candles, meta } }
+      let allCallCandles: any[] = callData.data?.data?.candles || callData.data?.candles || [];
+      let allPutCandles: any[] = putData.data?.data?.candles || putData.data?.candles || [];
 
-      // Add current day candles
-      if (callData.success && callData.data?.candles) {
-        allCallCandles = [...callData.data.candles];
-        console.log('📊 Current day Call candles:', allCallCandles.length);
-      }
+      const prevTimestamp = callData.data?.data?.meta?.prevTimestamp || callData.data?.meta?.prevTimestamp
+        || putData.data?.data?.meta?.prevTimestamp || putData.data?.meta?.prevTimestamp;
 
-      if (putData.success && putData.data?.candles) {
-        allPutCandles = [...putData.data.candles];
-        console.log('📊 Current day Put candles:', allPutCandles.length);
-      }
-
-      // Extract prevTimestamp for second API call - use from either call or put response
-      const prevTimestamp = callData?.data?.meta?.prevTimestamp || putData?.data?.meta?.prevTimestamp;
-
+      console.log('📊 Current day candles - Call:', allCallCandles.length, 'Put:', allPutCandles.length);
       console.log('📊 prevTimestamp found:', prevTimestamp);
 
-      // Second API call: ALWAYS make it with prevTimestamp
-      console.log('📊 ✅ ✅ ✅ EXECUTING SECOND API CALL with timestamp:', prevTimestamp);
+      // Second API call: Get previous day data with prevTimestamp
+      let straddleScrollPrev: number | null = null;
+      if (prevTimestamp) {
+        const [callPrevResponse, putPrevResponse] = await Promise.all([
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(callInstrumentKey)}&interval=I1&from=${prevTimestamp}&limit=500`),
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(putInstrumentKey)}&interval=I1&from=${prevTimestamp}&limit=500`)
+        ]);
 
-      const [callPrevResponse, putPrevResponse] = await Promise.all([
-        fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(callInstrumentKey)}&interval=1&unit=minutes&from=${prevTimestamp}&limit=500`),
-        fetch(`http://localhost:8080${apiEndpoint}?instrument_key=${encodeURIComponent(putInstrumentKey)}&interval=1&unit=minutes&from=${prevTimestamp}&limit=500`)
-      ]);
+        const callPrevData = await callPrevResponse.json();
+        const putPrevData = await putPrevResponse.json();
 
-      console.log('📊 Second API call completed');
+        const prevCallCandles = callPrevData.data?.data?.candles || callPrevData.data?.candles || [];
+        const prevPutCandles = putPrevData.data?.data?.candles || putPrevData.data?.candles || [];
 
-      const callPrevData = await callPrevResponse.json();
-      const putPrevData = await putPrevResponse.json();
+        // Capture the deeper prevTimestamp for infinite scroll
+        straddleScrollPrev = callPrevData.data?.data?.meta?.prevTimestamp || callPrevData.data?.meta?.prevTimestamp
+          || putPrevData.data?.data?.meta?.prevTimestamp || putPrevData.data?.meta?.prevTimestamp || null;
 
-      console.log('📊 Previous day Call data:', callPrevData);
-      console.log('📊 Previous day Put data:', putPrevData);
-      console.log('📊 Previous day data - Call candles:', callPrevData?.data?.candles?.length);
-      console.log('📊 Previous day data - Put candles:', putPrevData?.data?.candles?.length);
+        console.log('📊 Previous day candles - Call:', prevCallCandles.length, 'Put:', prevPutCandles.length);
 
-      // Prepend previous day candles
-      if (callPrevData.success && callPrevData.data?.candles) {
-        allCallCandles = [...callPrevData.data.candles, ...allCallCandles];
-        console.log('📊 Added previous day Call candles:', callPrevData.data.candles.length);
+        if (prevCallCandles.length > 0) {
+          allCallCandles = [...prevCallCandles, ...allCallCandles];
+        }
+        if (prevPutCandles.length > 0) {
+          allPutCandles = [...prevPutCandles, ...allPutCandles];
+        }
       }
 
-      if (putPrevData.success && putPrevData.data?.candles) {
-        allPutCandles = [...putPrevData.data.candles, ...allPutCandles];
-        console.log('📊 Added previous day Put candles:', putPrevData.data.candles.length);
-      }
+      // Store chart context for infinite scroll
+      chartContextRef.current = {
+        type: 'straddle',
+        callKey: callInstrumentKey,
+        putKey: putInstrumentKey,
+        prevTimestamp: straddleScrollPrev ?? prevTimestamp ?? null
+      };
 
       console.log('📊 Total combined candles - Call:', allCallCandles.length, 'Put:', allPutCandles.length);
 
-      // Convert to line series format (using close price) and extract OI data
+      // Convert to line series format
+      // public-candles timestamps are in milliseconds (divide by 1000 for seconds)
       if (allCallCandles.length > 0 && allPutCandles.length > 0) {
 
-        // Extract price data (close price for chart)
         const callLineData = allCallCandles
           .map((item: any) => ({
-            time: new Date(item[0]).getTime() / 1000 as any, // timestamp at index 0
-            value: item[4], // close price at index 4
+            time: Math.floor(item[0] / 1000) as any,
+            value: item[4],
           }))
           .sort((a: any, b: any) => a.time - b.time);
 
         const putLineData = allPutCandles
           .map((item: any) => ({
-            time: new Date(item[0]).getTime() / 1000 as any, // timestamp at index 0
-            value: item[4], // close price at index 4
+            time: Math.floor(item[0] / 1000) as any,
+            value: item[4],
           }))
           .sort((a: any, b: any) => a.time - b.time);
 
         // Extract volume data (index 5)
         const callVolumeData = allCallCandles
           .map((item: any) => ({
-            time: new Date(item[0]).getTime() / 1000 as any, // timestamp at index 0
-            value: item[5], // volume at index 5
+            time: Math.floor(item[0] / 1000) as any,
+            value: item[5],
           }))
           .sort((a: any, b: any) => a.time - b.time);
 
         const putVolumeData = allPutCandles
           .map((item: any) => ({
-            time: new Date(item[0]).getTime() / 1000 as any, // timestamp at index 0
-            value: item[5], // volume at index 5
+            time: Math.floor(item[0] / 1000) as any,
+            value: item[5],
           }))
           .sort((a: any, b: any) => a.time - b.time);
 
-        // Prepare straddle data for the worker (OI and LTP)
-        // Extract OI (index 6) and close price/LTP (index 4) from the same historical data
+        // Prepare straddle data (OI and LTP)
         const straddleDataMap = new Map<number, { callOI: number; putOI: number; callLTP: number; putLTP: number }>();
 
         allCallCandles.forEach((item: any) => {
-          const timestamp = new Date(item[0]).getTime() / 1000;
-          const oi = item[6]; // OI at index 6
-          const ltp = item[4]; // Close price (LTP) at index 4
+          const timestamp = Math.floor(item[0] / 1000);
+          const oi = item[6] || 0;
+          const ltp = item[4];
           if (!straddleDataMap.has(timestamp)) {
             straddleDataMap.set(timestamp, { callOI: 0, putOI: 0, callLTP: 0, putLTP: 0 });
           }
@@ -2476,9 +2496,9 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
         });
 
         allPutCandles.forEach((item: any) => {
-          const timestamp = new Date(item[0]).getTime() / 1000;
-          const oi = item[6]; // OI at index 6
-          const ltp = item[4]; // Close price (LTP) at index 4
+          const timestamp = Math.floor(item[0] / 1000);
+          const oi = item[6] || 0;
+          const ltp = item[4];
           if (!straddleDataMap.has(timestamp)) {
             straddleDataMap.set(timestamp, { callOI: 0, putOI: 0, callLTP: 0, putLTP: 0 });
           }
@@ -2487,7 +2507,6 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
           data.putLTP = ltp;
         });
 
-        // Convert map to array for worker
         const straddleInput = Array.from(straddleDataMap.entries()).map(([time, data]) => ({
           timestamp: time,
           strikePrice: strikePrice,
@@ -2497,62 +2516,178 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
           putLTP: data.putLTP
         }));
 
-        
-
-        // Update chart with both call and put data, strike price, expiry, straddle data (OI and LTP), and volume data
-        // DON'T pass custom labels - this signals it's a regular straddle chart
+        // Update chart with both call and put data
         chartRef.current?.updateData(callLineData, putLineData, strikePrice, selectedExpiry, straddleInput, callVolumeData, putVolumeData);
         chartRef.current?.show();
       }
     } catch (error) {
       console.error('Failed to fetch OHLC data:', error);
     }
-  }, [columns, sortedData, selectedExpiry, selectedCalendarExpiries, useIntradayChart]);
+  }, [columns, sortedData, selectedExpiry, selectedCalendarExpiries]);
 
   // Handle loading more historical candles for infinite scroll (Reverse Cursor Pagination)
   const handleLoadMoreCandles = useCallback(async () => {
-    if (isLoadingMoreCandles || !spotChartPrevTimestamp || !selectedInstrument) {
-      console.log('⏸️ Skipping load more: isLoading=', isLoadingMoreCandles, 'prevTimestamp=', spotChartPrevTimestamp);
+    const ctx = chartContextRef.current;
+
+    // Spot chart uses its own state; straddle/spread use the ref
+    if (ctx.type === 'spot') {
+      if (isLoadingMoreCandles || !spotChartPrevTimestamp || !selectedInstrument) return;
+
+      setIsLoadingMoreCandles(true);
+      try {
+        const spotInstrumentKey = getSpotIndexKey(selectedInstrument);
+        const apiUrl = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(spotInstrumentKey)}&interval=I5&from=${spotChartPrevTimestamp}&limit=500`;
+
+        const response = await fetch(apiUrl);
+        const data = await response.json();
+
+        const candles = data.data?.data?.candles || data.data?.candles;
+        const newPrevTimestamp = data.data?.data?.meta?.prevTimestamp || data.data?.meta?.prevTimestamp;
+
+        if (candles && candles.length > 0) {
+          const candleData: LineData[] = candles.map((candle: any[]) => ({
+            time: Math.floor(candle[0] / 1000) as any,
+            value: candle[4]
+          }));
+          candleData.sort((a, b) => (a.time as number) - (b.time as number));
+
+          if (newPrevTimestamp) {
+            setSpotChartPrevTimestamp(newPrevTimestamp);
+            chartContextRef.current.prevTimestamp = newPrevTimestamp;
+          }
+          chartRef.current?.prependData(candleData, []);
+        }
+      } catch (error) {
+        console.error('❌ Failed to load more spot candles:', error);
+      } finally {
+        setIsLoadingMoreCandles(false);
+      }
       return;
     }
 
-    setIsLoadingMoreCandles(true);
-    console.log('🔄 Loading more 500 candles from prevTimestamp:', spotChartPrevTimestamp);
+    // Straddle chart infinite scroll
+    if (ctx.type === 'straddle') {
+      if (isLoadingMoreCandles || !ctx.prevTimestamp || !ctx.callKey || !ctx.putKey) return;
 
-    try {
-      const spotInstrumentKey = getSpotIndexKey(selectedInstrument);
-      const apiUrl = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(spotInstrumentKey)}&interval=I5&from=${spotChartPrevTimestamp}&limit=500`;
+      setIsLoadingMoreCandles(true);
+      try {
+        const [callRes, putRes] = await Promise.all([
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(ctx.callKey)}&interval=I1&from=${ctx.prevTimestamp}&limit=500`),
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(ctx.putKey)}&interval=I1&from=${ctx.prevTimestamp}&limit=500`)
+        ]);
 
-      const response = await fetch(apiUrl);
-      const data = await response.json();
+        const callData = await callRes.json();
+        const putData = await putRes.json();
 
-      const candles = data.data?.data?.candles || data.data?.candles;
-      const newPrevTimestamp = data.data?.data?.meta?.prevTimestamp || data.data?.meta?.prevTimestamp;
+        const callCandles = callData.data?.data?.candles || callData.data?.candles || [];
+        const putCandles = putData.data?.data?.candles || putData.data?.candles || [];
+        const newPrev = callData.data?.data?.meta?.prevTimestamp || callData.data?.meta?.prevTimestamp
+          || putData.data?.data?.meta?.prevTimestamp || putData.data?.meta?.prevTimestamp;
 
-      if (candles && candles.length > 0) {
-        // Transform candle data to LineData format
-        const candleData: LineData[] = candles.map((candle: any[]) => ({
-          time: Math.floor(candle[0] / 1000) as any,
-          value: candle[4]
-        }));
+        if (callCandles.length > 0 || putCandles.length > 0) {
+          const callLineData: LineData[] = callCandles.map((c: any) => ({
+            time: Math.floor(c[0] / 1000) as any,
+            value: c[4]
+          })).sort((a: any, b: any) => a.time - b.time);
 
-        candleData.sort((a, b) => (a.time as number) - (b.time as number));
+          const putLineData: LineData[] = putCandles.map((c: any) => ({
+            time: Math.floor(c[0] / 1000) as any,
+            value: c[4]
+          })).sort((a: any, b: any) => a.time - b.time);
 
-        console.log('✅ Loaded', candles.length, 'more candles');
-        console.log('New prevTimestamp:', newPrevTimestamp);
+          // Volume data (index 5)
+          const callVolData: LineData[] = callCandles.map((c: any) => ({
+            time: Math.floor(c[0] / 1000) as any,
+            value: c[5]
+          })).sort((a: any, b: any) => a.time - b.time);
 
-        // Update prevTimestamp for next batch
-        if (newPrevTimestamp) {
-          setSpotChartPrevTimestamp(newPrevTimestamp);
+          const putVolData: LineData[] = putCandles.map((c: any) => ({
+            time: Math.floor(c[0] / 1000) as any,
+            value: c[5]
+          })).sort((a: any, b: any) => a.time - b.time);
+
+          // Straddle OI (callOI + putOI) and Straddle LTP (callLTP + putLTP)
+          const callMap = new Map<number, { ltp: number; oi: number }>();
+          callCandles.forEach((c: any) => callMap.set(Math.floor(c[0] / 1000), { ltp: c[4], oi: c[6] || 0 }));
+          const putMap = new Map<number, { ltp: number; oi: number }>();
+          putCandles.forEach((c: any) => putMap.set(Math.floor(c[0] / 1000), { ltp: c[4], oi: c[6] || 0 }));
+
+          const straddleOIData: LineData[] = [];
+          const straddleLTPData: LineData[] = [];
+          callMap.forEach((callVal, ts) => {
+            const putVal = putMap.get(ts);
+            if (putVal) {
+              straddleOIData.push({ time: ts as any, value: callVal.oi + putVal.oi });
+              straddleLTPData.push({ time: ts as any, value: callVal.ltp + putVal.ltp });
+            }
+          });
+          straddleOIData.sort((a, b) => (a.time as number) - (b.time as number));
+          straddleLTPData.sort((a, b) => (a.time as number) - (b.time as number));
+
+          if (newPrev) chartContextRef.current.prevTimestamp = newPrev;
+          chartRef.current?.prependData(callLineData, putLineData, undefined, undefined, callVolData, putVolData, straddleOIData, straddleLTPData);
         }
-
-        // Prepend data to chart
-        chartRef.current?.prependData(candleData, []);
+      } catch (error) {
+        console.error('❌ Failed to load more straddle candles:', error);
+      } finally {
+        setIsLoadingMoreCandles(false);
       }
-    } catch (error) {
-      console.error('❌ Failed to load more candles:', error);
-    } finally {
-      setIsLoadingMoreCandles(false);
+      return;
+    }
+
+    // Spread chart infinite scroll
+    if (ctx.type === 'spread') {
+      if (isLoadingMoreCandles || !ctx.prevTimestamp || !ctx.nearKey || !ctx.farKey) return;
+
+      setIsLoadingMoreCandles(true);
+      try {
+        const [nearRes, farRes] = await Promise.all([
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(ctx.nearKey)}&interval=I1&from=${ctx.prevTimestamp}&limit=500`),
+          fetch(`http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(ctx.farKey)}&interval=I1&from=${ctx.prevTimestamp}&limit=500`)
+        ]);
+
+        const nearData = await nearRes.json();
+        const farData = await farRes.json();
+
+        const nearCandles = nearData.data?.data?.candles || nearData.data?.candles || [];
+        const farCandles = farData.data?.data?.candles || farData.data?.candles || [];
+        const newPrev = nearData.data?.data?.meta?.prevTimestamp || nearData.data?.meta?.prevTimestamp
+          || farData.data?.data?.meta?.prevTimestamp || farData.data?.meta?.prevTimestamp;
+
+        if (nearCandles.length > 0 || farCandles.length > 0) {
+          // Build LTP maps and compute spread
+          const nearLTPMap = new Map<number, number>();
+          const farLTPMap = new Map<number, number>();
+
+          nearCandles.forEach((c: any) => nearLTPMap.set(Math.floor(c[0] / 1000), c[4]));
+          farCandles.forEach((c: any) => farLTPMap.set(Math.floor(c[0] / 1000), c[4]));
+
+          const nearLTPData: LineData[] = [];
+          const farLTPData: LineData[] = [];
+          const spreadLineData: LineData[] = [];
+
+          nearLTPMap.forEach((nearLTP, ts) => {
+            const farLTP = farLTPMap.get(ts);
+            if (farLTP !== undefined) {
+              nearLTPData.push({ time: ts as any, value: nearLTP });
+              farLTPData.push({ time: ts as any, value: farLTP });
+              spreadLineData.push({ time: ts as any, value: nearLTP - farLTP });
+            }
+          });
+
+          nearLTPData.sort((a, b) => (a.time as number) - (b.time as number));
+          farLTPData.sort((a, b) => (a.time as number) - (b.time as number));
+          spreadLineData.sort((a, b) => (a.time as number) - (b.time as number));
+
+          if (newPrev) chartContextRef.current.prevTimestamp = newPrev;
+          // For spread chart: callData = near expiry, putData = far expiry, callVolumeData = spread line (near - far)
+          chartRef.current?.prependData(nearLTPData, farLTPData, undefined, undefined, spreadLineData);
+        }
+      } catch (error) {
+        console.error('❌ Failed to load more spread candles:', error);
+      } finally {
+        setIsLoadingMoreCandles(false);
+      }
     }
   }, [isLoadingMoreCandles, spotChartPrevTimestamp, selectedInstrument]);
 
@@ -2688,6 +2823,7 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
                     // Store prevTimestamp for infinite scroll (used for loading older data on scroll)
                     if (prevTimestamp) {
                       setSpotChartPrevTimestamp(prevTimestamp);
+                      chartContextRef.current = { type: 'spot', prevTimestamp };
                       console.log('⏮️ prevTimestamp stored:', prevTimestamp, '→', new Date(prevTimestamp).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }));
                     }
 

@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, forwardRef, useImperativeHandle, memo } from 'react';
 import ChartModal, { ChartModalRef, DynamicSeriesData } from './ChartModal';
 import { LineData } from 'lightweight-charts';
 
@@ -21,6 +21,7 @@ interface Position {
 interface ExitEvent {
   timestamp: number; // milliseconds
   kind: 'target' | 'sl' | 'exit';
+  slAmount?: number; // SL threshold in rupees (e.g. 15000 means SL at -15000)
 }
 
 interface MTMChartProps {
@@ -30,26 +31,48 @@ interface MTMChartProps {
   exitEvent?: ExitEvent;
 }
 
-// Helper: fetch candles for one instrument key (2 batches - current + previous day)
-async function fetchCandlesForKey(instrumentKey: string, from: number): Promise<{ candles: any[]; prevTimestamp: number | null }> {
-  const apiUrl = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${from}&limit=500`;
-  const response = await fetch(apiUrl);
-  const data = await response.json();
+export interface MTMChartRef {
+  takeScreenshot: () => string | null;
+}
 
-  let allCandles = data.data?.data?.candles || data.data?.candles || [];
-  const prevTimestamp = data.data?.data?.meta?.prevTimestamp || data.data?.meta?.prevTimestamp;
-  let lastPrevTimestamp = prevTimestamp;
+// 1-min candles from 9:15 AM to 15:30 = 375 candles per trading day.
+const CANDLES_PER_DAY = 500;
+const SCROLL_CANDLE_LIMIT = 500;
 
-  if (prevTimestamp) {
-    const apiUrlPrev = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${prevTimestamp}&limit=500`;
-    const responsePrev = await fetch(apiUrlPrev);
-    const dataPrev = await responsePrev.json();
+// Helper: fetch candles for one instrument key, paginating backwards until we
+// reach candles at or before `untilMs` (milliseconds). Each page uses `pageLimit`.
+async function fetchCandlesForKey(
+  instrumentKey: string,
+  from: number,
+  untilMs: number,
+  pageLimit: number = CANDLES_PER_DAY
+): Promise<{ candles: any[]; prevTimestamp: number | null }> {
+  let allCandles: any[] = [];
+  let currentFrom = from;
+  let lastPrevTimestamp: number | null = null;
+  const MAX_PAGES = 20; // safety cap
 
-    const prevCandles = dataPrev.data?.data?.candles || dataPrev.data?.candles || [];
-    const newPrevTimestamp = dataPrev.data?.data?.meta?.prevTimestamp || dataPrev.data?.meta?.prevTimestamp;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const apiUrl = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(instrumentKey)}&interval=I1&from=${currentFrom}&limit=${pageLimit}`;
+    const response = await fetch(apiUrl);
+    const data = await response.json();
 
-    if (newPrevTimestamp) lastPrevTimestamp = newPrevTimestamp;
-    if (prevCandles.length > 0) allCandles = [...prevCandles, ...allCandles];
+    const candles: any[] = data.data?.data?.candles || data.data?.candles || [];
+    const prevTimestamp: number | null = data.data?.data?.meta?.prevTimestamp || data.data?.meta?.prevTimestamp || null;
+
+    // Prepend this page's candles (API returns newest-first in each page,
+    // but we accumulate oldest-first overall)
+    allCandles = [...candles, ...allCandles];
+    lastPrevTimestamp = prevTimestamp;
+
+    // Stop if no more pages or we've gone back far enough
+    if (!prevTimestamp) break;
+
+    // Check if the oldest candle we have is already at/before untilMs
+    const oldestTs = candles.length > 0 ? Math.min(...candles.map((c: any) => c[0])) : 0;
+    if (oldestTs > 0 && oldestTs <= untilMs) break;
+
+    currentFrom = prevTimestamp;
   }
 
   return { candles: allCandles, prevTimestamp: lastPrevTimestamp };
@@ -64,63 +87,92 @@ function candlesToLineData(candles: any[]): LineData[] {
   return lineData;
 }
 
+// Get 9:15 AM IST (market open) for a given date as UTC seconds.
+// IST = UTC+5:30, so 9:15 AM IST = 3:45 AM UTC (UTC+5:30 - 5:30 = UTC).
+function getMarketOpenSecondsForDate(yyyy: number, mm: number, dd: number): number {
+  const marketOpenUTC = new Date(Date.UTC(yyyy, mm, dd, 9, 15, 0, 0) - 330 * 60 * 1000);
+  return Math.floor(marketOpenUTC.getTime() / 1000);
+}
+
 // Get today's market open timestamp (9:15 AM IST)
 function getTodayMarketOpenSeconds(): number {
   const now = new Date();
-  const marketOpen = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 9, 15, 0, 0);
-  return Math.floor(marketOpen.getTime() / 1000);
+  const istNow = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  return getMarketOpenSecondsForDate(istNow.getFullYear(), istNow.getMonth(), istNow.getDate());
 }
 
-// Calculate combined MTM for multiple positions with different strikes
-// Each position gets its own candle data fetched separately, then we aggregate the P&L
-// mode: 'history' - calculate from entryDateTime, 'live' - calculate from today's market open (9:15 AM)
+// Given a set of candles, find the 9:15 AM IST market open timestamp for the MOST RECENT
+// trading day that actually has candle data. Falls back to today if candles are empty.
+// This handles weekends / holidays / after-hours when today has no data.
+function getLatestTradingDayOpenSeconds(candles: any[]): number {
+  if (!candles || candles.length === 0) return getTodayMarketOpenSeconds();
+
+  // Find the latest candle timestamp and work out its IST date
+  const latestTs = Math.max(...candles.map(c => Math.floor(c[0] / 1000)));
+  const latestDate = new Date(latestTs * 1000);
+  const istDate = new Date(latestDate.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  return getMarketOpenSecondsForDate(istDate.getFullYear(), istDate.getMonth(), istDate.getDate());
+}
+
+// Calculate combined MTM for multiple positions with different strikes.
+// Both live and history modes use entryLTP as the reference price and entryDateTime as
+// the filter start — so the MTM line always reflects actual P&L from the moment of entry.
 function calculateCombinedMTM(candlesMap: Map<string, any[]>, positions: Position[], mode: 'live' | 'history' = 'history'): LineData[] {
   if (positions.length === 0) return [];
 
-  // Build a map of timestamp -> total P&L across all positions
   const timestampPnlMap = new Map<number, number>();
-  const todayMarketOpenSeconds = getTodayMarketOpenSeconds();
 
   positions.forEach(position => {
     const candles = candlesMap.get(position.instrumentKey);
     if (!candles || candles.length === 0) return;
 
-    // Convert entryDateTime from milliseconds to seconds for comparison
+    const sortedCandles = candles.slice().sort((a, b) => a[0] - b[0]);
     const entryTimestampSeconds = Math.floor(position.entryDateTime / 1000);
 
-    // In Live mode, show from today's market open; in History mode, use entry time
-    const filterTimestamp = mode === 'live' ? todayMarketOpenSeconds : entryTimestampSeconds;
+    // Always filter candles from position entry time and use entryLTP as reference price.
+    // This ensures the MTM line reflects actual P&L from entry, not from market open.
+    const filterTimestamp = entryTimestampSeconds;
+    const referencePrice = position.entryLTP;
 
-    candles.forEach((candle: any[]) => {
+    const qty = position.totalQty || position.lotSize;
+
+    sortedCandles.forEach((candle: any[]) => {
       const timestamp = Math.floor(candle[0] / 1000);
-
-      // FILTER: Only calculate MTM based on mode
       if (timestamp < filterTimestamp) return;
 
       const currentPrice = candle[4]; // Close price
-      // Use totalQty (lots × contractSize) for P&L; fall back to lotSize for old data
-      const qty = position.totalQty || position.lotSize;
-      let pnl = 0;
+      const pnl = position.transactionType === 'BUY'
+        ? (currentPrice - referencePrice) * qty
+        : (referencePrice - currentPrice) * qty;
 
-      if (position.transactionType === 'BUY') {
-        pnl = (currentPrice - position.entryLTP) * qty;
-      } else {
-        pnl = (position.entryLTP - currentPrice) * qty;
-      }
-
-      // Add to existing P&L for this timestamp
       const existingPnl = timestampPnlMap.get(timestamp) || 0;
       timestampPnlMap.set(timestamp, existingPnl + pnl);
     });
   });
 
-  // Convert map to LineData array
   const mtmData: LineData[] = Array.from(timestampPnlMap.entries()).map(([timestamp, pnl]) => ({
     time: timestamp as any,
     value: pnl
   }));
 
   mtmData.sort((a, b) => (a.time as number) - (b.time as number));
+
+  // Prepend a zero-value anchor at 9:15 AM of the entry day so the MTM line
+  // starts flat at zero from market open — this eliminates the diagonal connector
+  // line that lightweight-charts draws from the chart left-edge to the first point,
+  // and also ensures entry markers render correctly (not at the first data point).
+  if (mtmData.length > 0) {
+    const firstTs = mtmData[0].time as number;
+    const firstDate = new Date(firstTs * 1000);
+    const istDate = new Date(firstDate.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+    const marketOpenSec = getMarketOpenSecondsForDate(
+      istDate.getFullYear(), istDate.getMonth(), istDate.getDate()
+    );
+    if (marketOpenSec < firstTs) {
+      mtmData.unshift({ time: marketOpenSec as any, value: 0 });
+    }
+  }
+
   return mtmData;
 }
 
@@ -139,12 +191,18 @@ const INSTRUMENT_SPOT_KEY_MAP: Record<string, string> = {
 // Colors for spot index lines (one per instrument name)
 const SPOT_COLORS = ['#facc15', '#fb923c', '#a3e635', '#f0abfc', '#67e8f9'];
 
-export default function MTMChart({ positions, theme = 'dark', embedded = false, strategyName, exitEvent }: MTMChartProps & { embedded?: boolean }) {
+const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>(function MTMChart({ positions, theme = 'dark', embedded = false, strategyName, exitEvent }, ref) {
   const chartRef = useRef<ChartModalRef>(null);
+
+  useImperativeHandle(ref, () => ({
+    takeScreenshot: () => chartRef.current?.takeScreenshot() ?? null,
+  }));
   const strategyNameRef = useRef(strategyName);
   strategyNameRef.current = strategyName;
+  const chartModeRef = useRef<'live' | 'history'>('live');
   const [isLoading, setIsLoading] = useState(false);
   const [chartMode, setChartMode] = useState<'live' | 'history'>('live'); // Default to Live mode
+  chartModeRef.current = chartMode;
   const [dynamicSeriesLabels, setDynamicSeriesLabels] = useState<string[]>([]);
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(new Set());
 
@@ -155,16 +213,30 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
   // Track which position IDs already have entry markers on the chart
   const markedPositionIdsRef = useRef<Set<string>>(new Set());
 
+  // True while fetchAllPositionsChart is running — prevents addEntryMarkers from racing
+  const isFetchingRef = useRef(false);
+
   // Fetch and show MTM chart grouped by instrument
   const fetchAllPositionsChart = useCallback(async () => {
     setIsLoading(true);
+    isFetchingRef.current = true;
     setChartOpened(true); // Mark that chart was opened by user
     markedPositionIdsRef.current = new Set(positions.map(p => p.id)); // reset tracked markers
 
     try {
-      const today = new Date();
-      today.setHours(23, 59, 59, 999);
-      const from = today.getTime();
+      // Always fetch from end of today so we get the latest candles.
+      // `untilMs` tells the fetcher how far back to paginate:
+      //   Live mode    → only today's data needed, so untilMs = start of today
+      //   History mode → paginate back to the earliest position entry time
+      const todayEnd = new Date();
+      todayEnd.setHours(23, 59, 59, 999);
+      const from = todayEnd.getTime();
+
+      const earliestEntryMs = positions.length > 0
+        ? Math.min(...positions.map(p => p.entryDateTime))
+        : from;
+      // In Live mode we only need today; in History mode go back to entry time
+      const untilMs = chartMode === 'history' ? earliestEntryMs : from;
 
       // Get unique instrument names (e.g. NIFTY, BANKNIFTY)
       const instrumentNames = [...new Set(positions.map(p => p.instrument))];
@@ -185,7 +257,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       // Fetch candles for ALL unique instrument keys + spot keys in parallel
       const allKeysToFetch = [...allInstrumentKeys, ...uniqueSpotKeys.filter(k => !allInstrumentKeys.includes(k))];
       const allResults = await Promise.all(
-        allKeysToFetch.map(key => fetchCandlesForKey(key, from).then(result => ({ key, result })))
+        allKeysToFetch.map(key => fetchCandlesForKey(key, from, untilMs).then(result => ({ key, result })))
       );
 
       // Build a map of instrumentKey -> candles
@@ -194,7 +266,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
         candlesMap.set(key, result.candles);
       });
 
-      // Store prevTimestamps per instrument key for infinite scroll (option keys only)
+      // Store prevTimestamps per instrument key for infinite scroll (option keys + spot keys)
       const newPrevTs = new Map<string, number>();
       allResults.forEach(({ key, result }) => {
         if (result.prevTimestamp) newPrevTs.set(key, result.prevTimestamp);
@@ -269,21 +341,44 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
         const expiry = positions[0]?.expiry || '';
 
         // Prepare positions metadata for tooltip
-        const positionsMetadata = positions.map((pos, i) => ({
-          id: pos.id,
-          instrumentKey: pos.instrumentKey,
-          strike: pos.strike,
-          optionType: pos.optionType,
-          transactionType: pos.transactionType,
-          entryLTP: pos.entryLTP,
-          lotSize: pos.lotSize,
-          totalQty: pos.totalQty || pos.lotSize,
-          entryDateTime: pos.entryDateTime,
-          instrument: pos.instrument,
-          chartMode: chartMode,
-          // Attach exit event only to first position in embedded mode; popup chart never shows exit markers
-          ...(i === 0 && embedded && exitEvent ? { exitEvent } : {}),
-        }));
+        // In Live mode, compute referenceLTP = first candle close at/after the most recent
+        // trading day's 9:15 AM so the real-time update path uses the same zero-origin
+        // reference as the historical series (handles weekends/holidays/after-hours).
+        // In history mode, if SL triggered, find where MTM first crossed -slAmount
+        // so the exit line lands at the actual breach candle, not the event timestamp.
+        let resolvedExitEvent = exitEvent;
+        if (exitEvent && exitEvent.kind === 'sl' && exitEvent.slAmount && chartMode === 'history') {
+          const slThreshold = -exitEvent.slAmount;
+          // Use combined MTM data (all positions together) to detect the crossing
+          const combinedMTM = calculateCombinedMTM(candlesMap, positions, 'history');
+          const crossingPoint = combinedMTM.find(pt => pt.value <= slThreshold);
+          if (crossingPoint) {
+            const crossingMs = (crossingPoint.time as number) * 1000;
+            console.log(`📊 MTMChart: SL crossing detected at ${new Date(crossingMs).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} (MTM=${crossingPoint.value.toFixed(0)}, threshold=${slThreshold})`);
+            resolvedExitEvent = { ...exitEvent, timestamp: crossingMs };
+          }
+        }
+
+        const positionsMetadata = positions.map((pos, i) => {
+          // Always use actual entry price as reference so tooltip P&L matches the position table
+          const referenceLTP = pos.entryLTP;
+          return {
+            id: pos.id,
+            instrumentKey: pos.instrumentKey,
+            strike: pos.strike,
+            optionType: pos.optionType,
+            transactionType: pos.transactionType,
+            entryLTP: pos.entryLTP,
+            referenceLTP,
+            lotSize: pos.lotSize,
+            totalQty: pos.totalQty || pos.lotSize,
+            entryDateTime: pos.entryDateTime,
+            instrument: pos.instrument,
+            chartMode: chartMode,
+            // Attach exit event only to first position in embedded mode; popup chart never shows exit markers
+            ...(i === 0 && embedded && resolvedExitEvent ? { exitEvent: resolvedExitEvent } : {}),
+          };
+        });
 
         chartRef.current?.updateDynamicSeries(dynamicSeries, strike, expiry, positionsMetadata);
         if (!embedded) {
@@ -296,6 +391,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       console.error('📊 Failed to fetch chart data:', error);
     } finally {
       setIsLoading(false);
+      isFetchingRef.current = false;
     }
   }, [positions, chartMode, exitEvent]);
 
@@ -330,7 +426,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
 
       const fetchPromises = allKeysToFetch.map(async key => {
         const ts = prevTimestamps.get(key)!;
-        const url = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(key)}&interval=I1&from=${ts}&limit=500`;
+        const url = `http://localhost:8080/api/public-candles?instrument_key=${encodeURIComponent(key)}&interval=I1&from=${ts}&limit=${SCROLL_CANDLE_LIMIT}`;
         const res = await fetch(url);
         const d = await res.json();
         return {
@@ -359,7 +455,11 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       });
       setPrevTimestamps(newPrevTs);
 
-      // Build dynamic series — hidden LTP + per instrument MTM + combined total + spot
+      // For infinite scroll we only prepend the raw LTP / spot series.
+      // MTM P&L cannot be accurately back-filled without the original reference price,
+      // and extending the MTM line before the position entry / 9:15 AM anchor would
+      // produce misleading values. Spot + hidden-LTP prepend ensures the tooltip and
+      // spot overlay remain accurate when the user scrolls far left.
       const dynamicSeries: DynamicSeriesData[] = [];
 
       // 0. Hidden LTP series per instrument key (for tooltip)
@@ -376,38 +476,7 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
         }
       });
 
-      // 1. Per-instrument total MTM
-      instrumentNames.forEach((instrumentName, index) => {
-        const instrumentPositions = positions.filter(p => p.instrument === instrumentName);
-        const mtmData = calculateCombinedMTM(candlesMap, instrumentPositions, chartMode);
-
-        if (mtmData.length > 0) {
-          const color = INSTRUMENT_COLORS[index % INSTRUMENT_COLORS.length];
-          dynamicSeries.push({
-            data: mtmData,
-            label: strategyNameRef.current ? `${strategyNameRef.current} — ${instrumentName} MTM` : `${instrumentName} MTM (${instrumentPositions.length} pos)`,
-            color,
-            priceScaleId: 'right',
-            lineWidth: 2,
-          });
-        }
-      });
-
-      // 2. Combined MTM (only if more than 1 instrument)
-      if (instrumentNames.length > 1) {
-        const totalMTMData = calculateCombinedMTM(candlesMap, positions, chartMode);
-        if (totalMTMData.length > 0) {
-          dynamicSeries.push({
-            data: totalMTMData,
-            label: strategyNameRef.current ? `${strategyNameRef.current} — Total MTM` : `Total MTM (${positions.length} positions)`,
-            color: '#f59e0b',
-            priceScaleId: 'right',
-            lineWidth: 4,
-          });
-        }
-      }
-
-      // 3. Spot index series (prepend historical data)
+      // 1. Spot index series (prepend historical data)
       spotKeyEntries.forEach(({ instrumentName, spotKey }, index) => {
         const candles = candlesMap.get(spotKey);
         if (candles && candles.length > 0) {
@@ -432,17 +501,23 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
     } finally {
       setIsLoadingMoreCandles(false);
     }
-  }, [isLoadingMoreCandles, prevTimestamps, positions, chartMode]);
+  }, [isLoadingMoreCandles, prevTimestamps, positions]);
 
   // Track if chart was manually opened at least once
   const [chartOpened, setChartOpened] = useState(false);
 
-  // In embedded mode, auto-load chart when positions are first added (or count changes)
+  // In embedded mode, auto-load chart when positions are first added.
+  // If the chart is already open, new positions are handled by the entry-marker effect below
+  // (addEntryMarkers) — no full reload needed, which avoids a slow network round-trip.
   const prevPositionCountRef = useRef(0);
   useEffect(() => {
     if (!embedded) return;
     if (positions.length === 0) return;
-    if (positions.length === prevPositionCountRef.current && chartOpened) return;
+    // Only do a full reload on first open (chartOpened === false)
+    if (chartOpened) {
+      prevPositionCountRef.current = positions.length;
+      return;
+    }
     prevPositionCountRef.current = positions.length;
     fetchAllPositionsChart();
   }, [positions.length, embedded]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -456,8 +531,13 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
   }, [chartMode]); // Only trigger when mode changes
 
   // When new positions are added while chart is open, push their entry markers without reloading.
+  // NOTE: chartMode is intentionally excluded — mode changes trigger a full reload via fetchAllPositionsChart,
+  // which resets markedPositionIdsRef. Including chartMode here would cause a race where stale markers
+  // get pushed onto the freshly-cleared series, making them flicker and disappear.
   useEffect(() => {
     if (!chartOpened) return;
+    // Don't race with fetchAllPositionsChart — it already bakes entry markers via updateDynamicSeries
+    if (isFetchingRef.current) return;
     const newPositions = positions.filter(p => !markedPositionIdsRef.current.has(p.id));
     if (newPositions.length === 0) return;
     newPositions.forEach(p => markedPositionIdsRef.current.add(p.id));
@@ -468,14 +548,15 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       optionType: p.optionType,
       transactionType: p.transactionType,
       entryLTP: p.entryLTP,
+      referenceLTP: p.entryLTP, // new markers use entryLTP as reference (no candle data available here)
       lotSize: p.lotSize,
       totalQty: p.totalQty || p.lotSize,
       entryDateTime: p.entryDateTime,
       instrument: p.instrument,
-      chartMode,
+      chartMode: chartModeRef.current,
     }));
     chartRef.current?.addEntryMarkers(metadata);
-  }, [positions, chartOpened, chartMode]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [positions, chartOpened]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Push exit marker when TP/SL fires.
   // If the chart is already open, markers go on immediately (with retries until series are loaded).
@@ -503,6 +584,9 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
 
     // Retry placing the exit marker every 300ms until series are populated.
     // Handles the race between fetchAllPositionsChart and series creation.
+    // Note: for SL in history mode, timestamp resolution via MTM crossing is handled
+    // inside fetchAllPositionsChart (positionsMetadata path). The retry here is mainly
+    // for the live-mode case where the exit fires while the chart is already open.
     let attempts = 0;
     let timer: ReturnType<typeof setTimeout>;
     const tryPlace = () => {
@@ -687,4 +771,8 @@ export default function MTMChart({ positions, theme = 'dark', embedded = false, 
       </div>
     </div>
   );
-}
+});
+
+MTMChart.displayName = 'MTMChart';
+
+export default MTMChart;

@@ -191,6 +191,7 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
   const maxRetries = 5;
   const baseRetryDelay = 2000; // 2 seconds
   const isManualDisconnectRef = useRef<boolean>(false);
+  const isConnectingRef = useRef<boolean>(false); // guard against in-flight auth fetch
   const { setConnected, setWebSocket, updateMarketData } = useMarketDataStore();
 
   // Redux integration for subscription management
@@ -204,12 +205,27 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
     }
 
     const connectWebSocket = async () => {
+      // Don't start a new connection if one is already in-flight
+      if (isConnectingRef.current) {
+        console.log('WebSocket auth already in-flight, skipping duplicate connect');
+        return;
+      }
+
       try {
+        isConnectingRef.current = true;
         await initProtobuf();
 
         // Check if we've exceeded max retries
         if (retryCountRef.current >= maxRetries) {
           console.error(`Max reconnection attempts (${maxRetries}) reached. Please refresh the page.`);
+          isConnectingRef.current = false;
+          return;
+        }
+
+        // If already manually disconnected (unmounted) before auth resolved, abort
+        if (isManualDisconnectRef.current) {
+          console.log('Component unmounted before auth resolved, aborting WebSocket connect');
+          isConnectingRef.current = false;
           return;
         }
 
@@ -217,10 +233,18 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
         console.log('Fetching fresh WebSocket authorization URL...');
         const wsUrl = await getUrl(token);
 
+        // Check again after the async auth fetch — component may have unmounted
+        if (isManualDisconnectRef.current) {
+          console.log('Component unmounted during auth fetch, discarding WebSocket URL');
+          isConnectingRef.current = false;
+          return;
+        }
+
         if (!wsUrl) {
           throw new Error('Failed to get WebSocket URL');
         }
 
+        isConnectingRef.current = false;
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
         setWebSocket(ws);
@@ -395,6 +419,7 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
           // Error events can fire even when connection is still working
         };
       } catch (error) {
+        isConnectingRef.current = false;
         console.error('Error connecting to WebSocket:', error);
         setConnected(false);
 
@@ -419,6 +444,7 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
     // Cleanup function
     return () => {
       isManualDisconnectRef.current = true;
+      isConnectingRef.current = false; // cancel any in-flight auth
       retryCountRef.current = 0; // Reset retry count on cleanup
 
       // Unsubscribe from Redux store

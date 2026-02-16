@@ -52,9 +52,11 @@ const getContractSize = (instrumentKey: string): number => {
 const formatValue = (num: number): string => {
   const absNum = Math.abs(num);
   const sign = num < 0 ? '-' : '';
-  if (absNum >= 10000000) return `${sign}${(absNum / 10000000).toFixed(1)}Cr`;
-  if (absNum >= 100000) return `${sign}${(absNum / 100000).toFixed(1)}L`;
-  if (absNum >= 1000) return `${sign}${(absNum / 1000).toFixed(1)}K`;
+  if (absNum >= 1000000000000) return `${sign}${(absNum / 1000000000000).toFixed(1)}LCr`;  // Lakh Crore
+  if (absNum >= 10000000000) return `${sign}${(absNum / 10000000000).toFixed(1)}KCr`;      // Thousand Crore
+  if (absNum >= 10000000) return `${sign}${(absNum / 10000000).toFixed(1)}Cr`;              // Crore
+  if (absNum >= 100000) return `${sign}${(absNum / 100000).toFixed(1)}L`;                   // Lakh
+  if (absNum >= 1000) return `${sign}${(absNum / 1000).toFixed(1)}K`;                       // Thousand
   return num.toFixed(0);
 };
 
@@ -103,7 +105,6 @@ export default function Profile({ theme }: ProfileProps) {
   const [gammaMode, setGammaMode] = useState<'1point' | '1percent'>('1percent');
 
   const [ohlcData, setOhlcData] = useState<number[][]>([]);
-  const [volumeData, setVolumeData] = useState<number[][]>([]);
   const [gexData, setGexData] = useState<GexStrikeData[]>([]);
   const [oiProfileData, setOiProfileData] = useState<OiStrikeData[]>([]);
   const [underlyingPrice, setUnderlyingPrice] = useState<number>(0);
@@ -184,15 +185,13 @@ export default function Profile({ theme }: ProfileProps) {
         today.setHours(23, 59, 59, 999);
         const result = await fetchCandlesForKey(selectedInstrument, interval, today.getTime());
         if (result.candles.length > 0) {
-          const { ohlc, volume } = parseCandleData(result.candles);
+          const { ohlc } = parseCandleData(result.candles);
           setOhlcData(ohlc);
-          setVolumeData(volume);
           setPrevTimestamp(result.prevTimestamp);
           setLastUpdate(new Date());
         } else {
           setError('No candle data returned');
           setOhlcData([]);
-          setVolumeData([]);
         }
       } catch (err: any) {
         setError(err.message || 'Failed to fetch candle data');
@@ -221,31 +220,21 @@ export default function Profile({ theme }: ProfileProps) {
         if (candles.length === 0) return;
 
         const ohlcSeries = chart.get('ohlc') as Highcharts.Series | undefined;
-        const volSeries = chart.get('volume') as Highcharts.Series | undefined;
-        if (!ohlcSeries || !volSeries) return;
+        if (!ohlcSeries) return;
 
         const existingData = (ohlcSeries.options as any).data as number[][];
         if (!existingData || existingData.length === 0) return;
 
         for (const candle of candles) {
           const ts = typeof candle[0] === 'string' ? new Date(candle[0]).getTime() : Number(candle[0]);
-          const o = Number(candle[1]), h = Number(candle[2]), l = Number(candle[3]), c = Number(candle[4]), v = Number(candle[5]) || 0;
+          const o = Number(candle[1]), h = Number(candle[2]), l = Number(candle[3]), c = Number(candle[4]);
           const lastPoint = existingData[existingData.length - 1];
 
           if (lastPoint[0] === ts) {
-            // Same candle — update last point in-place
             existingData[existingData.length - 1] = [ts, o, h, l, c];
             ohlcSeries.setData(existingData, true, false, false);
-
-            const volData = (volSeries.options as any).data as number[][];
-            if (volData && volData.length > 0) {
-              volData[volData.length - 1] = [ts, v];
-              volSeries.setData(volData, true, false, false);
-            }
           } else if (ts > lastPoint[0]) {
-            // New candle — add point, shift=false to keep all history
             ohlcSeries.addPoint([ts, o, h, l, c], true, false, false);
-            volSeries.addPoint([ts, v], true, false, false);
           }
         }
       } catch (_) {
@@ -320,9 +309,8 @@ export default function Profile({ theme }: ProfileProps) {
       const olderCandles = data.data?.data?.candles || data.data?.candles || [];
       const newPrevTimestamp = data.data?.data?.meta?.prevTimestamp || data.data?.meta?.prevTimestamp || null;
       if (olderCandles.length > 0) {
-        const { ohlc, volume } = parseCandleData(olderCandles);
+        const { ohlc } = parseCandleData(olderCandles);
         setOhlcData(prev => [...ohlc, ...prev]);
-        setVolumeData(prev => [...volume, ...prev]);
         setPrevTimestamp(newPrevTimestamp);
       }
     } catch (err: any) {
@@ -363,12 +351,20 @@ export default function Profile({ theme }: ProfileProps) {
 
   const keyLevels = computeKeyLevels();
 
-  // Get visible strikes within price range
+  // Get visible strikes within price range, expanding to include key GEX levels
   const getVisibleStrikes = () => {
     if (!underlyingPrice || gexData.length === 0) return { gex: gexData, oi: oiProfileData };
     const range = underlyingPrice * 0.03;
-    const min = underlyingPrice - range;
-    const max = underlyingPrice + range;
+    let min = underlyingPrice - range;
+    let max = underlyingPrice + range;
+    // Expand range to always include key levels so they're never cut off
+    if (keyLevels.ceMaxGex > 0) { min = Math.min(min, keyLevels.ceMaxGex); max = Math.max(max, keyLevels.ceMaxGex); }
+    if (keyLevels.peMaxGex > 0) { min = Math.min(min, keyLevels.peMaxGex); max = Math.max(max, keyLevels.peMaxGex); }
+    if (keyLevels.flipZone > 0) { min = Math.min(min, keyLevels.flipZone); max = Math.max(max, keyLevels.flipZone); }
+    // Add a small padding beyond key levels so bars aren't right at the edge
+    const padding = (max - min) * 0.02;
+    min -= padding;
+    max += padding;
     return {
       gex: gexData.filter(d => d.strike_price >= min && d.strike_price <= max),
       oi: oiProfileData.filter(d => d.strike_price >= min && d.strike_price <= max)
@@ -418,16 +414,14 @@ export default function Profile({ theme }: ProfileProps) {
 
     // Create clip path for the profile area to hide overflow
     const clipId = `profile-clip-${Date.now()}`;
-    renderer.clipRect(plotBox.x, plotBox.y, chartWidth - plotBox.x, plotBox.height)
+    renderer.clipRect(gexPanelX - 15, plotBox.y, chartWidth - gexPanelX + 15, plotBox.height)
       .attr({ id: clipId })
       .add();
     gexGroup.attr({ 'clip-path': `url(#${clipId})` });
     oiGroup.attr({ 'clip-path': `url(#${clipId})` });
 
-    // Get Y-axis extremes
-    const yExtremes = yAxis.getExtremes();
-    const yMin = yExtremes.min ?? 0;
-    const yMax = yExtremes.max ?? 0;
+    // Use the chart's Y-axis for pixel mapping so profile aligns with candle prices.
+    // Bars outside the visible Y range will be drawn but clipped by the clip-path.
 
     // Calculate bar height based on strike spacing
     const strikes = visibleData.gex.map(d => d.strike_price);
@@ -460,7 +454,6 @@ export default function Profile({ theme }: ProfileProps) {
         .add(gexGroup);
 
       for (const d of visibleData.gex) {
-        if (d.strike_price < yMin || d.strike_price > yMax) continue;
         const yPixel = yAxis.toPixels(d.strike_price, false);
         if (yPixel === undefined || isNaN(yPixel)) continue;
 
@@ -664,7 +657,6 @@ export default function Profile({ theme }: ProfileProps) {
         .add(oiGroup);
 
       for (const d of visibleData.oi) {
-        if (d.strike_price < yMin || d.strike_price > yMax) continue;
         const yPixel = yAxis.toPixels(d.strike_price, false);
         if (yPixel === undefined || isNaN(yPixel)) continue;
 
@@ -850,7 +842,7 @@ export default function Profile({ theme }: ProfileProps) {
         .add(oiGroup);
 
       // Strike labels on far right - more prominent
-      const visibleStrikes = visibleData.oi.filter(d => d.strike_price >= yMin && d.strike_price <= yMax);
+      const visibleStrikes = visibleData.oi;
       const labelStep = Math.max(1, Math.floor(visibleStrikes.length / 12));
       for (let i = 0; i < visibleStrikes.length; i += labelStep) {
         const d = visibleStrikes[i];
@@ -864,7 +856,7 @@ export default function Profile({ theme }: ProfileProps) {
 
     // --- Draw key level lines across the profile panels ---
     const drawKeyLine = (price: number, color: string, _label: string) => {
-      if (price <= 0 || price < yMin || price > yMax) return;
+      if (price <= 0) return;
       const yPixel = yAxis.toPixels(price, false);
       if (yPixel === undefined || isNaN(yPixel)) return;
 
@@ -958,52 +950,13 @@ export default function Profile({ theme }: ProfileProps) {
         }
       },
       title: { text: undefined },
-      rangeSelector: {
-        enabled: true,
-        inputEnabled: false,
-        buttonTheme: {
-          fill: theme === 'light' ? '#e5e7eb' : '#1f2937',
-          stroke: theme === 'light' ? '#d1d5db' : '#374151',
-          style: { color: textColor },
-          states: {
-            hover: { fill: theme === 'light' ? '#d1d5db' : '#374151' },
-            select: { fill: '#0a84ff', style: { color: '#ffffff' } }
-          }
-        },
-        labelStyle: { color: subtleTextColor },
-        buttons: [
-          { type: 'hour', count: 1, text: '1H' },
-          { type: 'hour', count: 4, text: '4H' },
-          { type: 'day', count: 1, text: '1D' },
-          { type: 'all', text: 'All' }
-        ],
-        selected: 2
-      },
-      navigator: {
-        enabled: true,
-        maskFill: theme === 'light' ? 'rgba(0,0,0,0.05)' : 'rgba(255,255,255,0.05)',
-        outlineColor: borderColor,
-        handles: {
-          backgroundColor: theme === 'light' ? '#e5e7eb' : '#374151',
-          borderColor: theme === 'light' ? '#9ca3af' : '#6b7280'
-        },
-        series: { color: '#0a84ff', lineWidth: 1 },
-        xAxis: { labels: { style: { color: subtleTextColor } } }
-      },
+      rangeSelector: { enabled: false },
+      navigator: { enabled: false },
       scrollbar: { enabled: false },
       xAxis: {
         type: 'datetime',
-        // Auto-scroll to show latest candle; overscroll adds right padding so the
-        // last candle is never flush against the right edge after addPoint
-        overscroll: (() => {
-          const msPerCandle = interval === 'I1' ? 60000 : interval === 'I5' ? 300000 : interval === 'I15' ? 900000 : 1800000;
-          return msPerCandle * 5; // ~5 candles of breathing room
-        })(),
-        // Default view: show last 4 hours worth of candles
-        range: (() => {
-          const msPerCandle = interval === 'I1' ? 60000 : interval === 'I5' ? 300000 : interval === 'I15' ? 900000 : 1800000;
-          return msPerCandle * 240; // last 240 candles
-        })(),
+        ordinal: true,
+        maxPadding: 0.05,
         labels: {
           style: {
             color: theme === 'light' ? '#6b7280' : '#9ca3af',
@@ -1026,55 +979,20 @@ export default function Profile({ theme }: ProfileProps) {
       },
       yAxis: [
         {
-          labels: {
-            align: 'right',
-            x: -3,
-            style: {
-              color: theme === 'light' ? '#1f2937' : '#e0e0e0',
-              fontSize: '11px',
-              fontWeight: '400',
-              textOutline: 'none'
-            },
-            useHTML: false
-          },
+          labels: { enabled: false },
           title: { text: undefined },
-          height: '85%',
-          lineWidth: 1,
-          lineColor: borderColor,
+          height: '100%',
+          lineWidth: 0,
           gridLineColor: gridColor,
           gridLineWidth: 1,
-          tickWidth: 1,
-          tickColor: borderColor,
+          tickWidth: 0,
           plotLines: buildPricePlotLines(),
-          resize: { enabled: true, lineColor: borderColor },
+          resize: { enabled: false },
           crosshair: {
             width: 1,
             snap: false,
             color: theme === 'light' ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.1)'
           }
-        },
-        {
-          labels: {
-            align: 'right',
-            x: -3,
-            style: {
-              color: theme === 'light' ? '#1f2937' : '#e0e0e0',
-              fontSize: '10px',
-              fontWeight: '400',
-              textOutline: 'none'
-            },
-            useHTML: false
-          },
-          title: { text: 'Vol', style: { color: subtleTextColor, fontSize: '10px', fontWeight: '600' } },
-          top: '87%',
-          height: '13%',
-          offset: 0,
-          lineWidth: 1,
-          lineColor: borderColor,
-          gridLineColor: gridColor,
-          gridLineWidth: 1,
-          tickWidth: 1,
-          tickColor: borderColor
         }
       ],
       tooltip: {
@@ -1095,10 +1013,6 @@ export default function Profile({ theme }: ProfileProps) {
               lineWidth: 1
             }
           },
-          animation: false
-        },
-        column: {
-          borderWidth: 0,
           animation: false
         },
         series: {
@@ -1132,17 +1046,6 @@ export default function Profile({ theme }: ProfileProps) {
             }
           }
         },
-        {
-          type: 'column',
-          name: 'Volume',
-          id: 'volume',
-          data: volumeData,
-          yAxis: 1,
-          color: theme === 'light' ? 'rgba(10,132,255,0.4)' : 'rgba(10,132,255,0.5)',
-          tooltip: { valueDecimals: 0 },
-          animation: false,
-          borderWidth: 0
-        }
       ],
       credits: { enabled: false }
     });
@@ -1152,7 +1055,145 @@ export default function Profile({ theme }: ProfileProps) {
     // Initial draw of profile bars
     setTimeout(() => drawProfileBars(), 200);
 
+    // --- Chart interactions (TradingView style) ---
+    const container = containerRef.current;
+    let panActive = false;    // left-click drag = pan X+Y
+    let yZoomActive = false;  // right-click drag = zoom Y scale
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let dragStartYMin = 0;
+    let dragStartYMax = 0;
+    let dragStartXMin = 0;
+    let dragStartXMax = 0;
+    let loadingMore = false;
+
+    // Mouse wheel on Y-axis/profile area: zoom Y-axis in/out
+    const handleWheel = (e: WheelEvent) => {
+      const chart = chartInstanceRef.current;
+      if (!chart) return;
+      const yAxis = chart.yAxis[0];
+      if (!yAxis) return;
+      const plotBox = (chart as any).plotBox;
+      if (!plotBox) return;
+
+      const rect = container!.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+      if (mouseX < plotBox.x + plotBox.width || mouseX > plotBox.x + plotBox.width + 650) return;
+      if (mouseY < plotBox.y || mouseY > plotBox.y + plotBox.height) return;
+
+      e.preventDefault();
+      const extremes = yAxis.getExtremes();
+      const range = extremes.max - extremes.min;
+      const zoomFactor = e.deltaY > 0 ? 1.1 : 0.9;
+      const mid = (extremes.max + extremes.min) / 2;
+      const newRange = range * zoomFactor;
+      yAxis.setExtremes(mid - newRange / 2, mid + newRange / 2, true, false);
+    };
+
+    const handleMouseDown = (e: MouseEvent) => {
+      const chart = chartInstanceRef.current;
+      if (!chart) return;
+      const plotBox = (chart as any).plotBox;
+      if (!plotBox) return;
+      const rect = container!.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      if (mouseX < plotBox.x || mouseX > plotBox.x + plotBox.width + 650) return;
+
+      dragStartX = e.clientX;
+      dragStartY = e.clientY;
+      const yExtremes = chart.yAxis[0].getExtremes();
+      dragStartYMin = yExtremes.min;
+      dragStartYMax = yExtremes.max;
+      const xExtremes = chart.xAxis[0].getExtremes();
+      dragStartXMin = xExtremes.min;
+      dragStartXMax = xExtremes.max;
+
+      if (e.button === 0) {
+        panActive = true;
+      } else if (e.button === 2) {
+        e.preventDefault();
+        yZoomActive = true;
+      }
+    };
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const chart = chartInstanceRef.current;
+      if (!chart) return;
+
+      if (panActive) {
+        const plotBox = (chart as any).plotBox;
+        if (!plotBox) return;
+        const deltaX = e.clientX - dragStartX;
+        const deltaY = e.clientY - dragStartY;
+
+        // Pan X-axis (horizontal drag)
+        const xRange = dragStartXMax - dragStartXMin;
+        const xDelta = (deltaX / plotBox.width) * xRange;
+        chart.xAxis[0].setExtremes(dragStartXMin - xDelta, dragStartXMax - xDelta, false, false);
+
+        // Pan Y-axis (vertical drag)
+        const yRange = dragStartYMax - dragStartYMin;
+        const yDelta = (deltaY / plotBox.height) * yRange;
+        chart.yAxis[0].setExtremes(dragStartYMin + yDelta, dragStartYMax + yDelta, false, false);
+
+        chart.redraw(false);
+
+        // Auto-load more candles when panning to the left edge
+        const newXMin = dragStartXMin - xDelta;
+        const ohlcSeries = chart.get('ohlc') as Highcharts.Series | undefined;
+        if (ohlcSeries && !loadingMore) {
+          const seriesData = (ohlcSeries.options as any).data as number[][];
+          if (seriesData && seriesData.length > 0 && newXMin <= seriesData[0][0]) {
+            loadingMore = true;
+            loadMoreCandles().finally(() => { loadingMore = false; });
+          }
+        }
+      } else if (yZoomActive) {
+        const deltaY = e.clientY - dragStartY;
+        const scaleFactor = 1 + deltaY * 0.005;
+        const range = dragStartYMax - dragStartYMin;
+        const mid = (dragStartYMax + dragStartYMin) / 2;
+        const newRange = range * scaleFactor;
+        chart.yAxis[0].setExtremes(mid - newRange / 2, mid + newRange / 2, true, false);
+      }
+    };
+
+    const handleMouseUp = () => { panActive = false; yZoomActive = false; };
+
+    const handleContextMenu = (e: MouseEvent) => {
+      const plotBox = (chartInstanceRef.current as any)?.plotBox;
+      if (!plotBox || !container) return;
+      const rect = container.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      if (mouseX >= plotBox.x && mouseX <= plotBox.x + plotBox.width + 650) {
+        e.preventDefault();
+      }
+    };
+
+    // Double-click to reset both axes to auto
+    const handleDblClick = () => {
+      const chart = chartInstanceRef.current;
+      if (!chart) return;
+      chart.xAxis[0].setExtremes(undefined, undefined, false, false);
+      chart.yAxis[0].setExtremes(undefined, undefined, false, false);
+      chart.redraw(false);
+    };
+
+    container!.addEventListener('wheel', handleWheel, { passive: false });
+    container!.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    container!.addEventListener('contextmenu', handleContextMenu);
+    container!.addEventListener('dblclick', handleDblClick);
+
     return () => {
+      container!.removeEventListener('wheel', handleWheel);
+      container!.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      container!.removeEventListener('contextmenu', handleContextMenu);
+      container!.removeEventListener('dblclick', handleDblClick);
       if (chartInstanceRef.current) {
         chartInstanceRef.current.destroy();
         chartInstanceRef.current = null;
@@ -1160,7 +1201,7 @@ export default function Profile({ theme }: ProfileProps) {
         oiGroupRef.current = null;
       }
     };
-  }, [ohlcData, volumeData, theme, selectedInstrument]);
+  }, [ohlcData, theme, selectedInstrument]);
 
   // Redraw profile bars when GEX/OI data changes (without recreating the whole chart)
   useEffect(() => {
@@ -1229,6 +1270,13 @@ export default function Profile({ theme }: ProfileProps) {
           font-size: 10px !important;
         }
 
+        .mouse-help-trigger:hover .mouse-help-tooltip {
+          display: block !important;
+        }
+        .mouse-help-trigger:hover svg {
+          opacity: 1 !important;
+        }
+
         .crisp-plotline {
           shape-rendering: crispEdges !important;
         }
@@ -1273,6 +1321,43 @@ export default function Profile({ theme }: ProfileProps) {
           {keyLevels.ceMaxGex > 0 && <span style={{ fontSize: '10px', color: '#ef4444', fontWeight: '500' }}>CE Max: {keyLevels.ceMaxGex}</span>}
           {keyLevels.flipZone > 0 && <span style={{ fontSize: '10px', color: '#d946ef', fontWeight: '500' }}>Flip: {keyLevels.flipZone}</span>}
           {keyLevels.peMaxGex > 0 && <span style={{ fontSize: '10px', color: '#22c55e', fontWeight: '500' }}>PE Max: {keyLevels.peMaxGex}</span>}
+          {/* Mouse controls help icon */}
+          <div style={{ position: 'relative', display: 'inline-flex', marginLeft: '4px' }} className="mouse-help-trigger">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" style={{ cursor: 'pointer', opacity: 0.6 }}>
+              <rect x="6" y="2" width="12" height="20" rx="6" stroke={subtleTextColor} strokeWidth="1.5" fill="none"/>
+              <line x1="12" y1="2" x2="12" y2="10" stroke={subtleTextColor} strokeWidth="1.5"/>
+              <circle cx="12" cy="7" r="1.5" fill={subtleTextColor}/>
+              <line x1="6" y1="10" x2="18" y2="10" stroke={subtleTextColor} strokeWidth="1" opacity="0.4"/>
+            </svg>
+            <div className="mouse-help-tooltip" style={{
+              position: 'absolute', top: '100%', left: '50%', transform: 'translateX(-50%)',
+              marginTop: '8px', padding: '10px 14px', borderRadius: '8px', zIndex: 9999,
+              background: theme === 'light' ? '#ffffff' : '#1a1a1a',
+              border: `1px solid ${theme === 'light' ? 'rgba(0,0,0,0.15)' : 'rgba(255,255,255,0.15)'}`,
+              boxShadow: '0 8px 24px rgba(0,0,0,0.3)', minWidth: '220px',
+              display: 'none', whiteSpace: 'nowrap'
+            }}>
+              <div style={{ fontSize: '11px', fontWeight: '700', color: textColor, marginBottom: '8px', borderBottom: `1px solid ${borderColor}`, paddingBottom: '6px' }}>Chart Controls</div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="7" y="2" width="10" height="16" rx="5" stroke="#0a84ff" strokeWidth="1.5"/><line x1="12" y1="2" x2="12" y2="8" stroke="#0a84ff" strokeWidth="1.5"/><path d="M8 20l4 2 4-2" stroke="#0a84ff" strokeWidth="1.5" fill="none"/></svg>
+                  <span style={{ fontSize: '10px', color: subtleTextColor }}>Left Drag — Pan chart (X + Y)</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="7" y="2" width="10" height="16" rx="5" stroke="#22c55e" strokeWidth="1.5"/><line x1="12" y1="2" x2="12" y2="8" stroke="#22c55e" strokeWidth="1.5"/><circle cx="12" cy="6" r="1.5" fill="#22c55e"/><path d="M9 19l3-2 3 2" stroke="#22c55e" strokeWidth="1.5" fill="none"/><path d="M9 21l3 2 3-2" stroke="#22c55e" strokeWidth="1.5" fill="none"/></svg>
+                  <span style={{ fontSize: '10px', color: subtleTextColor }}>Scroll on Y-axis — Zoom in/out</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="7" y="2" width="10" height="16" rx="5" stroke="#ef4444" strokeWidth="1.5"/><line x1="12" y1="10" x2="12" y2="8" stroke="#ef4444" strokeWidth="1.5"/><path d="M8 20l4 2 4-2" stroke="#ef4444" strokeWidth="1.5" fill="none"/></svg>
+                  <span style={{ fontSize: '10px', color: subtleTextColor }}>Right Drag — Scale Y-axis</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none"><rect x="7" y="2" width="10" height="16" rx="5" stroke="#fbbf24" strokeWidth="1.5"/><line x1="12" y1="2" x2="12" y2="8" stroke="#fbbf24" strokeWidth="1.5"/><circle cx="9" cy="20" r="1" fill="#fbbf24"/><circle cx="15" cy="20" r="1" fill="#fbbf24"/></svg>
+                  <span style={{ fontSize: '10px', color: subtleTextColor }}>Double Click — Reset all axes</span>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
           {/* Instrument */}

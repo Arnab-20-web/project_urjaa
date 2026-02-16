@@ -2,23 +2,8 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-data-grid';
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
-import MTMChart from './MTMChart';
+import MTMChart, { MTMChartRef } from './MTMChart';
 
-// Helper function to get display name from instrument key
-const getDisplayName = (instrumentKey: string): string => {
-  if (instrumentKey === 'NSE_INDEX|Nifty 50') return 'NIFTY';
-  if (instrumentKey === 'NSE_INDEX|Nifty Bank') return 'BANKNIFTY';
-  if (instrumentKey === 'NSE_INDEX|NIFTY FIN SERVICE') return 'FINNIFTY';
-  if (instrumentKey === 'NSE_INDEX|NIFTY MID SELECT') return 'MIDCPNIFTY';
-  if (instrumentKey === 'BSE_INDEX|SENSEX' || instrumentKey === 'BSE_INDEX|Sensex' || instrumentKey === 'BSE_INDEX|SENSEX 50') return 'SENSEX';
-
-  const parts = instrumentKey.split('|');
-  if (parts.length > 1) {
-    return parts[1].trim();
-  }
-
-  return instrumentKey;
-};
 
 export const INITIAL_STRATEGY_COUNT = 5;
 
@@ -37,6 +22,12 @@ export interface Position {
   pnl: number;
   entryDateTime: number; // Timestamp in milliseconds when the position was entered
   entrySpotPrice?: number; // Spot index price at entry time
+  // Entry Greeks (raw values from market data at position creation time)
+  entryDelta?: number;
+  entryGamma?: number;
+  entryTheta?: number;
+  entryVega?: number;
+  entryIV?: number;
 }
 
 // Map instrument display name -> spot index key (for live spot lookup)
@@ -72,7 +63,7 @@ interface MTMAnalyzerProps {
   onStrategyCountChange?: (count: number) => void; // Reports current number of strategy tabs
   onStrategyNameChange?: (name: string) => void; // Reports active strategy name
   spotInstrumentKeys?: string[]; // Spot index keys already subscribed by parent (e.g. ['NSE_INDEX|Nifty 50'])
-  onExitEvent?: (event: { tabIdx: number; timestamp: number; kind: 'target' | 'sl' } | null) => void; // Reports TP/SL exit event to parent for embedded chart marker
+  onExitEvent?: (event: { tabIdx: number; timestamp: number; kind: 'target' | 'sl'; slAmount?: number } | null) => void; // Reports TP/SL exit event to parent for embedded chart marker
   onActiveStrategyChange?: (idx: number) => void; // Reports active tab index to parent
 }
 
@@ -291,14 +282,26 @@ export default function MTMAnalyzer({
     }
   }, []);
 
-  // After mount, re-notify parent of any persisted exit events so embedded chart restores markers
+  // After mount, re-notify parent of any persisted exit events so embedded chart restores markers.
+  // Read directly from localStorage because useState setters from the restore effect above
+  // are batched and won't be reflected until the next render — reading state here would
+  // still see the initial (empty) values.
   useEffect(() => {
-    tabTpslTriggered.forEach((kind, tabIdx) => {
-      const ts = tabTpslTriggeredAt[tabIdx];
-      if (kind && ts) {
-        onExitEvent?.({ tabIdx, timestamp: ts, kind: kind === 'TP' ? 'target' : 'sl' });
-      }
-    });
+    try {
+      const savedData = localStorage.getItem('mtm-analyzer-strategy-data');
+      if (!savedData) return;
+      const parsed = JSON.parse(savedData);
+      const triggered: (string | null)[] = parsed.tabTpslTriggered ?? [];
+      const triggeredAt: (number | null)[] = parsed.tabTpslTriggeredAt ?? [];
+      const slValues: (number | null)[] = parsed.tabSL ?? [];
+      triggered.forEach((kind, tabIdx) => {
+        const ts = triggeredAt[tabIdx];
+        if (kind && ts) {
+          const slAmt = slValues[tabIdx] ?? 0;
+          onExitEvent?.({ tabIdx, timestamp: ts, kind: kind === 'TP' ? 'target' : 'sl', ...(kind === 'SL' && slAmt > 0 ? { slAmount: slAmt } : {}) });
+        }
+      });
+    } catch { /* ignore */ }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // run once on mount only
 
@@ -398,10 +401,8 @@ export default function MTMAnalyzer({
       return next;
     });
 
-    // Switch to that strategy tab so the user sees where positions landed
-    if (strategyIndex !== -1) {
-      setActiveStrategy(targetIdx);
-    }
+    // Always switch to the target tab so the user sees where positions landed
+    setActiveStrategy(targetIdx);
 
     // Fire a toast for each position added from outside
     incoming.forEach(pos => {
@@ -429,22 +430,31 @@ export default function MTMAnalyzer({
     { id: 'delete', title: '', width: 45 }, // Delete button column
   ], []);
 
-  // Greeks columns
+  // Greeks columns — one column per value (Entry / Current / Diff) per greek
   const greeksColumns: GridColumn[] = useMemo(() => [
-    { id: 'instrument', title: 'Inst', width: 65 },
-    { id: 'strike', title: 'Strike', width: 70 },
-    { id: 'lotSize', title: 'Lot', width: 45 },
-    { id: 'expiry', title: 'Expiry', width: 85 },
-    { id: 'optionType', title: 'Type', width: 45 },
-    { id: 'transactionType', title: 'B/S', width: 45 },
-    { id: 'entryPrice', title: 'Entry ₹', width: 80 },
-    { id: 'currentLTP', title: 'LTP ₹', width: 75 },
-    { id: 'pnl', title: 'MTM', width: 80 },
-    { id: 'delta', title: 'Delta', width: 70 },
-    { id: 'theta', title: 'Theta', width: 70 },
-    { id: 'vega', title: 'Vega', width: 70 },
-    { id: 'iv', title: 'IV %', width: 70 },
-    { id: 'gamma', title: 'Gamma', width: 75 },
+    { id: 'instrument', title: 'Inst', width: 58 },
+    { id: 'strike', title: 'Strike', width: 65 },
+    { id: 'lotSize', title: 'Lot', width: 40 },
+    { id: 'optionType', title: 'Type', width: 40 },
+    { id: 'transactionType', title: 'B/S', width: 40 },
+    { id: 'entryPrice', title: 'Entry ₹', width: 75 },
+    { id: 'currentLTP', title: 'LTP ₹', width: 70 },
+    { id: 'pnl', title: 'MTM', width: 75 },
+    { id: 'deltaEntry',   title: 'Δ Entry',   width: 68, group: 'Delta' },
+    { id: 'deltaCurrent', title: 'Δ Current', width: 68, group: 'Delta' },
+    { id: 'deltaDiff',    title: 'Δ Chg',     width: 65, group: 'Delta' },
+    { id: 'thetaEntry',   title: 'Θ Entry',   width: 68, group: 'Theta' },
+    { id: 'thetaCurrent', title: 'Θ Current', width: 68, group: 'Theta' },
+    { id: 'thetaDiff',    title: 'Θ Chg',     width: 65, group: 'Theta' },
+    { id: 'vegaEntry',    title: 'V Entry',   width: 68, group: 'Vega' },
+    { id: 'vegaCurrent',  title: 'V Current', width: 68, group: 'Vega' },
+    { id: 'vegaDiff',     title: 'V Chg',     width: 65, group: 'Vega' },
+    { id: 'ivEntry',      title: 'IV Entry',  width: 68, group: 'IV' },
+    { id: 'ivCurrent',    title: 'IV Current',width: 68, group: 'IV' },
+    { id: 'ivDiff',       title: 'IV Chg',    width: 65, group: 'IV' },
+    { id: 'gammaEntry',   title: 'Γ Entry',   width: 72, group: 'Gamma' },
+    { id: 'gammaCurrent', title: 'Γ Current', width: 72, group: 'Gamma' },
+    { id: 'gammaDiff',    title: 'Γ Chg',     width: 68, group: 'Gamma' },
   ], []);
 
   // Helper: resolve LTP for a single position from marketData
@@ -515,7 +525,7 @@ export default function MTMAnalyzer({
       const firedAt = Date.now();
       setTabTpslTriggered(prev => { const next = [...prev]; next[tabIdx] = kind; return next; });
       setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = firedAt; return next; });
-      onExitEvent?.({ tabIdx, timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl' });
+      onExitEvent?.({ tabIdx, timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl', ...(kind === 'SL' && sl > 0 ? { slAmount: sl } : {}) });
       // Capture spot price at exit moment — prefer keys already subscribed by parent
       const exitStoreData = useMarketDataStore.getState().marketData;
       const exitSpotFromParent = spotInstrumentKeys.map(k => exitStoreData.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;
@@ -556,7 +566,8 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
-    const liveLTPBuy = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey)?.ltp ?? entryPrice;
+    const md = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey);
+    const liveLTPBuy = md?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
       instrument: orderDialogData.instrument,
@@ -572,6 +583,11 @@ export default function MTMAnalyzer({
       pnl: (liveLTPBuy - entryPrice) * totalQty,
       entryDateTime: entryDateTime,
       entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
+      entryDelta: md?.delta || undefined,
+      entryGamma: md?.gamma || undefined,
+      entryTheta: md?.theta || undefined,
+      entryVega: md?.vega || undefined,
+      entryIV: md?.iv || undefined,
     };
 
     console.log('MTMAnalyzer - New position created:', newPosition);
@@ -599,7 +615,8 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
-    const liveLTPSell = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey)?.ltp ?? entryPrice;
+    const md = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey);
+    const liveLTPSell = md?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
       instrument: orderDialogData.instrument,
@@ -615,6 +632,11 @@ export default function MTMAnalyzer({
       pnl: (entryPrice - liveLTPSell) * totalQty,
       entryDateTime: entryDateTime,
       entrySpotPrice: dialogSpotPrice > 0 ? dialogSpotPrice : undefined,
+      entryDelta: md?.delta || undefined,
+      entryGamma: md?.gamma || undefined,
+      entryTheta: md?.theta || undefined,
+      entryVega: md?.vega || undefined,
+      entryIV: md?.iv || undefined,
     };
 
     console.log('MTMAnalyzer - New position created:', newPosition);
@@ -659,42 +681,48 @@ export default function MTMAnalyzer({
 
   // Calculate positional greeks totals per instrument group
   const groupPositionalGreeks = useMemo(() => {
-    const result: { [instrument: string]: { delta: number; theta: number; vega: number; gamma: number; iv: number; ivCount: number } } = {};
+    const result: { [instrument: string]: {
+      delta: number; theta: number; vega: number; gamma: number; iv: number; ivCount: number;
+      entryDelta: number; entryTheta: number; entryVega: number; entryGamma: number; entryIV: number; entryIvCount: number;
+    } } = {};
 
     Object.entries(groupedPositions).forEach(([instrument, groupPositions]) => {
-      let totalDelta = 0;
-      let totalTheta = 0;
-      let totalVega = 0;
-      let totalGamma = 0;
-      let totalIV = 0;
-      let ivCount = 0;
+      let totalDelta = 0, totalTheta = 0, totalVega = 0, totalGamma = 0, totalIV = 0, ivCount = 0;
+      let totalEntryDelta = 0, totalEntryTheta = 0, totalEntryVega = 0, totalEntryGamma = 0, totalEntryIV = 0, entryIvCount = 0;
 
       groupPositions.forEach(pos => {
-        const liveData = marketData.get(pos.instrumentKey);
-        if (!liveData) return;
         const isSell = pos.transactionType === 'SELL';
         const qty = pos.lotSize;
 
-        const rawDelta = liveData.delta || 0;
-        totalDelta += (isSell ? -1 : 1) * rawDelta * qty;
-
-        const rawTheta = liveData.theta || 0;
-        totalTheta += (isSell ? Math.abs(rawTheta) : -Math.abs(rawTheta)) * qty;
-
-        const rawVega = liveData.vega || 0;
-        totalVega += (isSell ? -Math.abs(rawVega) : Math.abs(rawVega)) * qty;
-
-        const rawGamma = liveData.gamma || 0;
-        totalGamma += (isSell ? -Math.abs(rawGamma) : Math.abs(rawGamma)) * qty;
-
-        const iv = liveData.iv || 0;
-        if (iv > 0) {
-          totalIV += iv;
-          ivCount++;
+        // Current greeks from live market data
+        const liveData = marketData.get(pos.instrumentKey);
+        if (liveData) {
+          const rawDelta = liveData.delta || 0;
+          totalDelta += (isSell ? -1 : 1) * rawDelta * qty;
+          const rawTheta = liveData.theta || 0;
+          totalTheta += (isSell ? Math.abs(rawTheta) : -Math.abs(rawTheta)) * qty;
+          const rawVega = liveData.vega || 0;
+          totalVega += (isSell ? -Math.abs(rawVega) : Math.abs(rawVega)) * qty;
+          const rawGamma = liveData.gamma || 0;
+          totalGamma += (isSell ? -Math.abs(rawGamma) : Math.abs(rawGamma)) * qty;
+          const iv = liveData.iv || 0;
+          if (iv > 0) { totalIV += iv; ivCount++; }
         }
+
+        // Entry greeks from stored position data
+        if (pos.entryDelta !== undefined) totalEntryDelta += (isSell ? -1 : 1) * pos.entryDelta * qty;
+        if (pos.entryTheta !== undefined) totalEntryTheta += (isSell ? Math.abs(pos.entryTheta) : -Math.abs(pos.entryTheta)) * qty;
+        if (pos.entryVega !== undefined) totalEntryVega += (isSell ? -Math.abs(pos.entryVega) : Math.abs(pos.entryVega)) * qty;
+        if (pos.entryGamma !== undefined) totalEntryGamma += (isSell ? -Math.abs(pos.entryGamma) : Math.abs(pos.entryGamma)) * qty;
+        if (pos.entryIV !== undefined && pos.entryIV > 0) { totalEntryIV += pos.entryIV; entryIvCount++; }
       });
 
-      result[instrument] = { delta: totalDelta, theta: totalTheta, vega: totalVega, gamma: totalGamma, iv: ivCount > 0 ? totalIV / ivCount : 0, ivCount };
+      result[instrument] = {
+        delta: totalDelta, theta: totalTheta, vega: totalVega, gamma: totalGamma,
+        iv: ivCount > 0 ? totalIV / ivCount : 0, ivCount,
+        entryDelta: totalEntryDelta, entryTheta: totalEntryTheta, entryVega: totalEntryVega, entryGamma: totalEntryGamma,
+        entryIV: entryIvCount > 0 ? totalEntryIV / entryIvCount : 0, entryIvCount,
+      };
     });
 
     return result;
@@ -714,20 +742,113 @@ export default function MTMAnalyzer({
   // Calculate portfolio greeks (sum of all positional greeks across all instruments)
   const portfolioGreeks = useMemo(() => {
     let delta = 0, theta = 0, vega = 0, gamma = 0, ivSum = 0, ivCount = 0;
+    let entryDelta = 0, entryTheta = 0, entryVega = 0, entryGamma = 0, entryIvSum = 0, entryIvCount = 0;
     Object.values(groupPositionalGreeks).forEach(pg => {
       delta += pg.delta;
       theta += pg.theta;
       vega += pg.vega;
       gamma += pg.gamma;
       if (pg.ivCount > 0) { ivSum += pg.iv * pg.ivCount; ivCount += pg.ivCount; }
+      entryDelta += pg.entryDelta;
+      entryTheta += pg.entryTheta;
+      entryVega += pg.entryVega;
+      entryGamma += pg.entryGamma;
+      if (pg.entryIvCount > 0) { entryIvSum += pg.entryIV * pg.entryIvCount; entryIvCount += pg.entryIvCount; }
     });
-    return { delta, theta, vega, gamma, iv: ivCount > 0 ? ivSum / ivCount : 0 };
+    return {
+      delta, theta, vega, gamma, iv: ivCount > 0 ? ivSum / ivCount : 0,
+      entryDelta, entryTheta, entryVega, entryGamma, entryIV: entryIvCount > 0 ? entryIvSum / entryIvCount : 0,
+    };
   }, [groupPositionalGreeks]);
 
   // Calculate total P&L
   const totalPnL = useMemo(() => {
     return positions.reduce((sum, pos) => sum + pos.pnl, 0);
   }, [positions]);
+
+  // Ref to MTMChart for screenshot — populated via onMountRef callback
+  const mtmChartRef = useRef<MTMChartRef | null>(null);
+
+  // Download: P&L CSV + chart PNG in a named folder (via sequential <a> clicks)
+  const handleDownload = useCallback(() => {
+    const strategyName = strategyNames[activeStrategy] || `Strategy_${activeStrategy + 1}`;
+    const safeName = strategyName.replace(/[^a-z0-9_\-]/gi, '_');
+    const timestamp = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })
+      .replace(/[/,: ]/g, '-').replace(/-+/g, '-');
+
+    // --- Build P&L CSV ---
+    const pnlHeaders = ['Instrument', 'Strike', 'Lot', 'Expiry', 'Type', 'B/S', 'Entry ₹', 'Spot @Entry', 'Entry Date', 'Entry Time', 'Current ₹', 'P&L'];
+    const greeksHeaders = ['Instrument', 'Strike', 'Lot', 'Type', 'B/S', 'Entry ₹', 'LTP ₹', 'MTM', 'E.Δ', 'Δ', 'dΔ', 'E.Θ', 'Θ', 'dΘ', 'E.V', 'V', 'dV', 'E.IV', 'IV%', 'dIV', 'E.Γ', 'Γ', 'dΓ'];
+
+    const pnlRows = positions.map(pos => {
+      const entryDate = new Date(pos.entryDateTime).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' });
+      const entryTime = new Date(pos.entryDateTime).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour12: false });
+      return [
+        pos.instrument, pos.strike, pos.lotSize, pos.expiry, pos.optionType, pos.transactionType,
+        pos.entryLTP.toFixed(2), pos.entrySpotPrice ?? '', entryDate, entryTime,
+        pos.currentLTP.toFixed(2), pos.pnl.toFixed(2),
+      ];
+    });
+
+    const greeksRows = positions.map(pos => {
+      const liveData = marketData.get(pos.instrumentKey);
+      const curDelta = liveData?.delta ?? 0;
+      const curTheta = liveData?.theta ?? 0;
+      const curVega = liveData?.vega ?? 0;
+      const curGamma = liveData?.gamma ?? 0;
+      const curIV = liveData?.iv ?? 0;
+      const eDelta = pos.entryDelta ?? 0;
+      const eTheta = pos.entryTheta ?? 0;
+      const eVega = pos.entryVega ?? 0;
+      const eGamma = pos.entryGamma ?? 0;
+      const eIV = pos.entryIV ?? 0;
+      return [
+        pos.instrument, pos.strike, pos.lotSize, pos.optionType, pos.transactionType,
+        pos.entryLTP.toFixed(2), pos.currentLTP.toFixed(2), pos.pnl.toFixed(2),
+        eDelta.toFixed(4), curDelta.toFixed(4), (curDelta - eDelta).toFixed(4),
+        eTheta.toFixed(4), curTheta.toFixed(4), (curTheta - eTheta).toFixed(4),
+        eVega.toFixed(4), curVega.toFixed(4), (curVega - eVega).toFixed(4),
+        eIV.toFixed(2), curIV.toFixed(2), (curIV - eIV).toFixed(2),
+        eGamma.toFixed(6), curGamma.toFixed(6), (curGamma - eGamma).toFixed(6),
+      ];
+    });
+
+    const escapeCSV = (v: any) => {
+      const s = String(v);
+      return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const toCSV = (headers: string[], rows: any[][]) =>
+      [headers, ...rows].map(r => r.map(escapeCSV).join(',')).join('\n');
+
+    const csvContent = [
+      `Strategy: ${strategyName}`,
+      `Downloaded: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`,
+      `Total P&L: ${totalPnL.toFixed(2)}`,
+      '',
+      '=== P&L Table ===',
+      toCSV(pnlHeaders, pnlRows),
+      '',
+      '=== Greeks Table ===',
+      toCSV(greeksHeaders, greeksRows),
+    ].join('\n');
+
+    const csvBlob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const csvUrl = URL.createObjectURL(csvBlob);
+    const csvLink = document.createElement('a');
+    csvLink.href = csvUrl;
+    csvLink.download = `${safeName}/${safeName}_pnl_${timestamp}.csv`;
+    csvLink.click();
+    setTimeout(() => URL.revokeObjectURL(csvUrl), 10000);
+
+    // --- Chart PNG ---
+    const dataUrl = mtmChartRef.current?.takeScreenshot();
+    if (dataUrl) {
+      const imgLink = document.createElement('a');
+      imgLink.href = dataUrl;
+      imgLink.download = `${safeName}/${safeName}_chart_${timestamp}.png`;
+      imgLink.click();
+    }
+  }, [positions, strategyNames, activeStrategy, totalPnL, marketData]);
 
   // Dragging handlers
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -1174,7 +1295,7 @@ export default function MTMAnalyzer({
             borderBottom: `1px solid ${cardBorder}`,
           }}>
             {/* Left: title + P&L inline */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', minWidth: 0, overflow: 'hidden' }}>
               <span style={{ fontSize: '15px', fontWeight: '700', color: subtleTextColor, letterSpacing: '1px', textTransform: 'uppercase' }}>MTM</span>
               <div style={{ width: '1px', height: '18px', background: cardBorder }} />
               <span style={{
@@ -1199,7 +1320,23 @@ export default function MTMAnalyzer({
               ))}
             </div>
             {/* Right: action buttons */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+              <button
+                onClick={handleDownload}
+                title="Download P&L table + chart snapshot"
+                style={{
+                  background: 'transparent',
+                  border: '1px solid transparent',
+                  color: subtleTextColor,
+                  cursor: 'pointer', padding: '0', width: '30px', height: '30px',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  borderRadius: '5px', transition: 'all 0.15s',
+                }}
+                onMouseEnter={e => { e.currentTarget.style.background = cardBorder; e.currentTarget.style.color = textColor; }}
+                onMouseLeave={e => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = subtleTextColor; }}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 3v13M7 11l5 5 5-5M4 20h16" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"/></svg>
+              </button>
               <button
                 onClick={() => setShowGreeks(prev => !prev)}
                 title="Toggle Greeks view"
@@ -1621,9 +1758,11 @@ export default function MTMAnalyzer({
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               {Object.entries(groupedPositions).map(([instrument, groupPositions]) => {
                 const groupPnL = groupPnLs[instrument];
-                const rowHeight = 36;
+                const rowHeight = showGreeks ? 46 : 36;
                 const headerHeight = 40;
-                const gridHeight = headerHeight + (groupPositions.length * rowHeight);
+                // In Greeks mode the DataGrid renders an extra group-header row (Delta/Theta/Vega/IV/Gamma labels)
+                // on top of the column header row — both are `headerHeight` tall, so account for both.
+                const gridHeight = headerHeight + (showGreeks ? headerHeight : 0) + (groupPositions.length * rowHeight);
 
                 return (
                   <div key={instrument} style={{
@@ -1847,54 +1986,70 @@ export default function MTMAnalyzer({
                             };
                           }
 
-                          // Greeks columns - pull live data from marketData store
-                          if (columnId === 'delta' || columnId === 'theta' || columnId === 'vega' || columnId === 'iv' || columnId === 'gamma') {
+                          // Flat greek columns — one value per cell
+                          if (columnId === 'deltaEntry' || columnId === 'deltaCurrent' || columnId === 'deltaDiff' ||
+                              columnId === 'thetaEntry' || columnId === 'thetaCurrent' || columnId === 'thetaDiff' ||
+                              columnId === 'vegaEntry'  || columnId === 'vegaCurrent'  || columnId === 'vegaDiff'  ||
+                              columnId === 'ivEntry'    || columnId === 'ivCurrent'    || columnId === 'ivDiff'    ||
+                              columnId === 'gammaEntry' || columnId === 'gammaCurrent' || columnId === 'gammaDiff') {
                             const liveData = marketData.get(position.instrumentKey);
                             const isSell = position.transactionType === 'SELL';
-                            const qty = position.lotSize; // multiply greeks by lot size qty
-                            let value = 0;
-                            let displayValue = '—';
-                            let color = subtleTextColor;
+                            const qty = position.lotSize;
 
-                            if (liveData) {
-                              if (columnId === 'delta') {
-                                // PE delta is naturally negative, CE is naturally positive.
-                                // Selling flips the sign: sell PE → positive delta, sell CE → negative delta.
-                                const raw = liveData.delta || 0;
-                                value = (isSell ? -1 : 1) * raw * qty;
-                                displayValue = raw !== 0 ? value.toFixed(2) : '—';
-                                color = value >= 0 ? '#10b981' : '#ef4444';
-                              } else if (columnId === 'theta') {
-                                const raw = liveData.theta || 0;
-                                value = (isSell ? Math.abs(raw) : -Math.abs(raw)) * qty;
-                                displayValue = raw !== 0 ? value.toFixed(2) : '—';
-                                color = value >= 0 ? '#10b981' : '#ef4444';
-                              } else if (columnId === 'vega') {
-                                const raw = liveData.vega || 0;
-                                value = (isSell ? -Math.abs(raw) : Math.abs(raw)) * qty;
-                                displayValue = raw !== 0 ? value.toFixed(2) : '—';
-                                color = value >= 0 ? '#3b82f6' : '#ef4444';
-                              } else if (columnId === 'iv') {
-                                // IV is not multiplied by qty — it's a % value per contract
-                                value = liveData.iv || 0;
-                                displayValue = value !== 0 ? `${value.toFixed(2)}%` : '—';
-                                color = '#8b5cf6';
-                              } else if (columnId === 'gamma') {
-                                const raw = liveData.gamma || 0;
-                                value = (isSell ? -Math.abs(raw) : Math.abs(raw)) * qty;
-                                displayValue = raw !== 0 ? value.toFixed(4) : '—';
-                                color = value >= 0 ? '#06b6d4' : '#ef4444';
-                              }
+                            const calc = (raw: number, key: string): number => {
+                              if (key === 'delta') return (isSell ? -1 : 1) * raw * qty;
+                              if (key === 'theta') return (isSell ? Math.abs(raw) : -Math.abs(raw)) * qty;
+                              if (key === 'vega')  return (isSell ? -Math.abs(raw) : Math.abs(raw)) * qty;
+                              if (key === 'iv')    return raw;
+                              /* gamma */           return (isSell ? -Math.abs(raw) : Math.abs(raw)) * qty;
+                            };
+
+                            const greekKey = columnId.startsWith('delta') ? 'delta'
+                              : columnId.startsWith('theta') ? 'theta'
+                              : columnId.startsWith('vega')  ? 'vega'
+                              : columnId.startsWith('iv')    ? 'iv'
+                              : 'gamma';
+
+                            const isGamma = greekKey === 'gamma';
+                            const isIV    = greekKey === 'iv';
+                            const fmt = (v: number) => isGamma ? v.toFixed(4) : isIV ? `${v.toFixed(2)}%` : v.toFixed(2);
+
+                            const entryKeyMap: Record<string, string> = { delta: 'entryDelta', theta: 'entryTheta', vega: 'entryVega', iv: 'entryIV', gamma: 'entryGamma' };
+                            const rawEntry   = (position as any)[entryKeyMap[greekKey]] as number | undefined;
+                            const rawCurrent = liveData ? ((liveData as any)[greekKey] as number | undefined) : undefined;
+
+                            const entryVal   = rawEntry   != null && rawEntry   !== 0 ? calc(rawEntry, greekKey)   : null;
+                            const currentVal = rawCurrent != null && rawCurrent !== 0 ? calc(rawCurrent, greekKey) : null;
+                            const diffVal    = entryVal != null && currentVal != null ? currentVal - entryVal : null;
+
+                            const isEntry   = columnId.endsWith('Entry');
+                            const isCurrent = columnId.endsWith('Current');
+                            const isDiff    = columnId.endsWith('Diff');
+
+                            let displayStr = '—';
+                            let textColor = subtleTextColor;
+
+                            if (isEntry && entryVal != null) {
+                              displayStr = fmt(entryVal);
+                              textColor = 'rgba(156,163,175,0.85)';
+                            } else if (isCurrent && currentVal != null) {
+                              displayStr = fmt(currentVal);
+                              textColor = greekKey === 'delta' ? (currentVal >= 0 ? '#10b981' : '#ef4444')
+                                : greekKey === 'theta'  ? (currentVal >= 0 ? '#10b981' : '#ef4444')
+                                : greekKey === 'vega'   ? (currentVal >= 0 ? '#3b82f6' : '#ef4444')
+                                : greekKey === 'iv'     ? '#8b5cf6'
+                                : (currentVal >= 0 ? '#06b6d4' : '#ef4444');
+                            } else if (isDiff && diffVal != null) {
+                              displayStr = `${diffVal >= 0 ? '+' : ''}${fmt(diffVal)}`;
+                              textColor = diffVal > 0 ? '#10b981' : diffVal < 0 ? '#ef4444' : subtleTextColor;
                             }
 
                             return {
                               kind: GridCellKind.Text,
-                              data: displayValue,
-                              displayData: displayValue,
+                              data: displayStr,
+                              displayData: displayStr,
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: color,
-                              },
+                              themeOverride: { textDark: textColor },
                             };
                           }
 
@@ -1906,6 +2061,7 @@ export default function MTMAnalyzer({
                           };
                         }}
                         columns={showGreeks ? greeksColumns : columns}
+                        freezeColumns={showGreeks ? 5 : 6}
                         rows={groupPositions.length}
                         width="100%"
                         height="100%"
@@ -1922,6 +2078,7 @@ export default function MTMAnalyzer({
                           fgIconHeader: textColor,
                           textHeader: textColor,
                           textHeaderSelected: textColor,
+                          textGroupHeader: '#ffffff',
                           bgCell: theme === 'light' ? '#ffffff' : '#0a0a0a',
                           bgCellMedium: theme === 'light' ? '#f8f9fa' : '#111111',
                           bgHeader: theme === 'light' ? '#f1f5f9' : '#1a1a1a',
@@ -1941,19 +2098,36 @@ export default function MTMAnalyzer({
                       />
                     </div>
 
-                    {/* Positional Greeks Summary Row */}
+                    {/* Positional Greeks Summary Row — flat columns matching greeksColumns layout */}
                     {showGreeks && (() => {
                       const pg = groupPositionalGreeks[instrument];
                       if (!pg) return null;
-                      // greeksColumns: inst(65) strike(70) lot(45) expiry(85) type(45) b/s(45) entry(80) ltp(75) mtm(80) delta(70) theta(70) vega(70) iv(70) gamma(75)
-                      // Label spans first 9 cols = 65+70+45+85+45+45+80+75+80 = 590px, then delta/theta/vega/iv/gamma
-                      const cells: { label: string; color: string; width: number }[] = [
-                        { label: 'Positional Greeks', color: '#f59e0b', width: 590 },
-                        { label: pg.delta !== 0 ? pg.delta.toFixed(2) : '—', color: pg.delta >= 0 ? '#10b981' : '#ef4444', width: 70 },
-                        { label: pg.theta !== 0 ? pg.theta.toFixed(2) : '—', color: pg.theta >= 0 ? '#10b981' : '#ef4444', width: 70 },
-                        { label: pg.vega !== 0 ? pg.vega.toFixed(2) : '—', color: pg.vega >= 0 ? '#3b82f6' : '#ef4444', width: 70 },
-                        { label: pg.iv > 0 ? `${pg.iv.toFixed(2)}%` : '—', color: '#8b5cf6', width: 70 },
-                        { label: pg.gamma !== 0 ? pg.gamma.toFixed(4) : '—', color: pg.gamma >= 0 ? '#06b6d4' : '#ef4444', width: 75 },
+                      const mutedColor = 'rgba(156, 163, 175, 0.7)';
+                      const dc = (v: number) => v > 0 ? '#10b981' : v < 0 ? '#ef4444' : mutedColor;
+                      const ds = (v: number) => v >= 0 ? '+' : '';
+                      // Flat cells matching greeksColumns exactly:
+                      // label(463) | deltaEntry(68) deltaCurrent(68) deltaDiff(65)
+                      //            | thetaEntry(68) thetaCurrent(68) thetaDiff(65)
+                      //            | vegaEntry(68)  vegaCurrent(68)  vegaDiff(65)
+                      //            | ivEntry(68)    ivCurrent(68)    ivDiff(65)
+                      //            | gammaEntry(72) gammaCurrent(72) gammaDiff(68)
+                      const flatCells: { val: string; color: string; width: number }[] = [
+                        { val: 'Positional Greeks', color: '#f59e0b', width: 463 },
+                        { val: pg.entryDelta !== 0 ? pg.entryDelta.toFixed(2) : '—', color: mutedColor, width: 68 },
+                        { val: pg.delta !== 0 ? pg.delta.toFixed(2) : '—', color: pg.delta >= 0 ? '#10b981' : '#ef4444', width: 68 },
+                        { val: pg.entryDelta !== 0 && pg.delta !== 0 ? `${ds(pg.delta - pg.entryDelta)}${(pg.delta - pg.entryDelta).toFixed(2)}` : '—', color: dc(pg.delta - pg.entryDelta), width: 65 },
+                        { val: pg.entryTheta !== 0 ? pg.entryTheta.toFixed(2) : '—', color: mutedColor, width: 68 },
+                        { val: pg.theta !== 0 ? pg.theta.toFixed(2) : '—', color: pg.theta >= 0 ? '#10b981' : '#ef4444', width: 68 },
+                        { val: pg.entryTheta !== 0 && pg.theta !== 0 ? `${ds(pg.theta - pg.entryTheta)}${(pg.theta - pg.entryTheta).toFixed(2)}` : '—', color: dc(pg.theta - pg.entryTheta), width: 65 },
+                        { val: pg.entryVega !== 0 ? pg.entryVega.toFixed(2) : '—', color: mutedColor, width: 68 },
+                        { val: pg.vega !== 0 ? pg.vega.toFixed(2) : '—', color: pg.vega >= 0 ? '#3b82f6' : '#ef4444', width: 68 },
+                        { val: pg.entryVega !== 0 && pg.vega !== 0 ? `${ds(pg.vega - pg.entryVega)}${(pg.vega - pg.entryVega).toFixed(2)}` : '—', color: dc(pg.vega - pg.entryVega), width: 65 },
+                        { val: pg.entryIV > 0 ? `${pg.entryIV.toFixed(2)}%` : '—', color: mutedColor, width: 68 },
+                        { val: pg.iv > 0 ? `${pg.iv.toFixed(2)}%` : '—', color: '#8b5cf6', width: 68 },
+                        { val: pg.entryIV > 0 && pg.iv > 0 ? `${ds(pg.iv - pg.entryIV)}${(pg.iv - pg.entryIV).toFixed(2)}%` : '—', color: dc(pg.iv - pg.entryIV), width: 65 },
+                        { val: pg.entryGamma !== 0 ? pg.entryGamma.toFixed(4) : '—', color: mutedColor, width: 72 },
+                        { val: pg.gamma !== 0 ? pg.gamma.toFixed(4) : '—', color: pg.gamma >= 0 ? '#06b6d4' : '#ef4444', width: 72 },
+                        { val: pg.entryGamma !== 0 && pg.gamma !== 0 ? `${ds(pg.gamma - pg.entryGamma)}${(pg.gamma - pg.entryGamma).toFixed(4)}` : '—', color: dc(pg.gamma - pg.entryGamma), width: 68 },
                       ];
                       return (
                         <div style={{
@@ -1961,26 +2135,23 @@ export default function MTMAnalyzer({
                           alignItems: 'center',
                           borderTop: `1px solid ${cardBorder}`,
                           background: theme === 'light' ? 'rgba(245, 158, 11, 0.06)' : 'rgba(245, 158, 11, 0.08)',
-                          height: '34px',
+                          height: '36px',
                           overflow: 'hidden',
                         }}>
-                          {cells.map((cell, i) => (
+                          {flatCells.map((cell, i) => (
                             <div key={i} style={{
                               width: `${cell.width}px`,
                               minWidth: `${cell.width}px`,
-                              padding: '0 8px',
+                              padding: '0 6px',
+                              borderRight: i < flatCells.length - 1 ? `1px solid ${cardBorder}` : 'none',
                               fontSize: '12px',
-                              fontWeight: '600',
+                              fontWeight: i === 0 ? '600' : '700',
                               color: cell.color,
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
-                              borderRight: i < cells.length - 1 ? `1px solid ${cardBorder}` : 'none',
-                              height: '100%',
-                              display: 'flex',
-                              alignItems: 'center',
                             }}>
-                              {cell.label}
+                              {cell.val}
                             </div>
                           ))}
                         </div>
@@ -2015,38 +2186,93 @@ export default function MTMAnalyzer({
                     </div>
                   </div>
 
-                  {/* Greeks values row */}
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'stretch',
-                    height: '52px',
-                  }}>
-                    {[
-                      { label: 'Delta', value: portfolioGreeks.delta !== 0 ? portfolioGreeks.delta.toFixed(2) : '—', color: portfolioGreeks.delta >= 0 ? '#10b981' : '#ef4444' },
-                      { label: 'Theta', value: portfolioGreeks.theta !== 0 ? portfolioGreeks.theta.toFixed(2) : '—', color: portfolioGreeks.theta >= 0 ? '#10b981' : '#ef4444' },
-                      { label: 'Vega', value: portfolioGreeks.vega !== 0 ? portfolioGreeks.vega.toFixed(2) : '—', color: portfolioGreeks.vega >= 0 ? '#3b82f6' : '#ef4444' },
-                      { label: 'IV %', value: portfolioGreeks.iv > 0 ? `${portfolioGreeks.iv.toFixed(2)}%` : '—', color: '#8b5cf6' },
-                      { label: 'Gamma', value: portfolioGreeks.gamma !== 0 ? portfolioGreeks.gamma.toFixed(4) : '—', color: portfolioGreeks.gamma >= 0 ? '#06b6d4' : '#ef4444' },
-                      { label: 'Net P&L', value: `${totalPnL >= 0 ? '+' : ''}₹${totalPnL.toFixed(2)}`, color: totalPnL >= 0 ? '#10b981' : '#ef4444' },
-                    ].map((item, i, arr) => (
-                      <div key={item.label} style={{
-                        flex: 1,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '3px',
-                        borderRight: i < arr.length - 1 ? `1px solid ${cardBorder}` : 'none',
-                        padding: '0 8px',
-                      }}>
-                        <div style={{ fontSize: '10px', color: subtleTextColor, fontWeight: '600', letterSpacing: '0.4px', textTransform: 'uppercase' }}>
-                          {item.label}
+                  {/* Greeks values row — flat Entry / Current / Change per greek */}
+                  <div style={{ padding: '10px 12px' }}>
+                    {(() => {
+                      const pg = portfolioGreeks;
+                      const dc = (v: number) => v > 0 ? '#10b981' : v < 0 ? '#ef4444' : subtleTextColor;
+                      const ds = (v: number) => v >= 0 ? '+' : '';
+                      const mutedColor = 'rgba(156, 163, 175, 0.8)';
+                      const groups = [
+                        {
+                          label: 'Δ Delta',
+                          entryVal: pg.entryDelta !== 0 ? pg.entryDelta.toFixed(2) : '—',
+                          currentVal: pg.delta !== 0 ? pg.delta.toFixed(2) : '—',
+                          diffVal: pg.entryDelta !== 0 && pg.delta !== 0 ? `${ds(pg.delta - pg.entryDelta)}${(pg.delta - pg.entryDelta).toFixed(2)}` : '—',
+                          currentColor: pg.delta >= 0 ? '#10b981' : '#ef4444',
+                          diffColor: dc(pg.delta - pg.entryDelta),
+                        },
+                        {
+                          label: 'Θ Theta',
+                          entryVal: pg.entryTheta !== 0 ? pg.entryTheta.toFixed(2) : '—',
+                          currentVal: pg.theta !== 0 ? pg.theta.toFixed(2) : '—',
+                          diffVal: pg.entryTheta !== 0 && pg.theta !== 0 ? `${ds(pg.theta - pg.entryTheta)}${(pg.theta - pg.entryTheta).toFixed(2)}` : '—',
+                          currentColor: pg.theta >= 0 ? '#10b981' : '#ef4444',
+                          diffColor: dc(pg.theta - pg.entryTheta),
+                        },
+                        {
+                          label: 'V Vega',
+                          entryVal: pg.entryVega !== 0 ? pg.entryVega.toFixed(2) : '—',
+                          currentVal: pg.vega !== 0 ? pg.vega.toFixed(2) : '—',
+                          diffVal: pg.entryVega !== 0 && pg.vega !== 0 ? `${ds(pg.vega - pg.entryVega)}${(pg.vega - pg.entryVega).toFixed(2)}` : '—',
+                          currentColor: pg.vega >= 0 ? '#3b82f6' : '#ef4444',
+                          diffColor: dc(pg.vega - pg.entryVega),
+                        },
+                        {
+                          label: 'IV %',
+                          entryVal: pg.entryIV > 0 ? `${pg.entryIV.toFixed(2)}%` : '—',
+                          currentVal: pg.iv > 0 ? `${pg.iv.toFixed(2)}%` : '—',
+                          diffVal: pg.entryIV > 0 && pg.iv > 0 ? `${ds(pg.iv - pg.entryIV)}${(pg.iv - pg.entryIV).toFixed(2)}%` : '—',
+                          currentColor: '#8b5cf6',
+                          diffColor: dc(pg.iv - pg.entryIV),
+                        },
+                        {
+                          label: 'Γ Gamma',
+                          entryVal: pg.entryGamma !== 0 ? pg.entryGamma.toFixed(4) : '—',
+                          currentVal: pg.gamma !== 0 ? pg.gamma.toFixed(4) : '—',
+                          diffVal: pg.entryGamma !== 0 && pg.gamma !== 0 ? `${ds(pg.gamma - pg.entryGamma)}${(pg.gamma - pg.entryGamma).toFixed(4)}` : '—',
+                          currentColor: pg.gamma >= 0 ? '#06b6d4' : '#ef4444',
+                          diffColor: dc(pg.gamma - pg.entryGamma),
+                        },
+                        {
+                          label: 'Net P&L',
+                          entryVal: '',
+                          currentVal: `${totalPnL >= 0 ? '+' : ''}₹${totalPnL.toFixed(2)}`,
+                          diffVal: '',
+                          currentColor: totalPnL >= 0 ? '#10b981' : '#ef4444',
+                          diffColor: subtleTextColor,
+                        },
+                      ];
+                      return (
+                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                          {groups.map((g, i) => (
+                            <div key={i} style={{
+                              flex: '1 1 120px',
+                              background: theme === 'dark' ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)',
+                              border: `1px solid ${cardBorder}`,
+                              borderRadius: '6px',
+                              padding: '6px 10px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: '4px',
+                            }}>
+                              <div style={{ fontSize: '10px', fontWeight: '600', color: subtleTextColor, letterSpacing: '0.4px', textTransform: 'uppercase' }}>
+                                {g.label}
+                              </div>
+                              {g.entryVal ? (
+                                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', fontSize: '12px', fontWeight: '700' }}>
+                                  <span style={{ color: mutedColor }}>{g.entryVal}</span>
+                                  <span style={{ color: g.currentColor }}>{g.currentVal}</span>
+                                  <span style={{ color: g.diffColor }}>{g.diffVal}</span>
+                                </div>
+                              ) : (
+                                <div style={{ fontSize: '14px', fontWeight: '700', color: g.currentColor }}>{g.currentVal}</div>
+                              )}
+                            </div>
+                          ))}
                         </div>
-                        <div style={{ fontSize: '15px', fontWeight: '700', color: item.color }}>
-                          {item.value}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -2077,12 +2303,13 @@ export default function MTMAnalyzer({
             borderRadius: '0 0 12px 12px',
           }}>
             <MTMChart
+              ref={mtmChartRef}
               key={activeStrategy}
               positions={positions}
               theme={theme}
               strategyName={strategyNames[activeStrategy]}
               exitEvent={tpslTriggered && activeTpslTriggeredAt
-                ? { timestamp: activeTpslTriggeredAt, kind: tpslTriggered === 'TP' ? 'target' : 'sl' }
+                ? { timestamp: activeTpslTriggeredAt, kind: tpslTriggered === 'TP' ? 'target' : 'sl', ...(tpslTriggered === 'SL' && activeSL > 0 ? { slAmount: activeSL } : {}) }
                 : undefined}
             />
           </div>

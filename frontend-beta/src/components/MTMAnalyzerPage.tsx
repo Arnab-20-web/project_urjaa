@@ -1,541 +1,360 @@
-import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-data-grid';
-import '@glideapps/glide-data-grid/dist/index.css';
-import MTMChartInline from './MTMChartInline';
+import { useEffect, useState, useCallback, useMemo } from 'react';
+import MTMAnalyzer, { Position as MTMPosition, INITIAL_STRATEGY_COUNT } from './MTMAnalyzer';
+import MTMChart from './MTMChart';
+import { Panel, Group, Separator } from 'react-resizable-panels';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
 
-interface Position {
-  id: string;
-  instrument: string;
-  instrumentKey: string;
-  strike: number;
-  lotSize: number;
-  expiry: string;
-  optionType: 'CE' | 'PE';
-  transactionType: 'BUY' | 'SELL';
-  entryLTP: number;
-  currentLTP: number;
-  pnl: number;
-  entryDateTime: number;
+// Map instrument display name -> spot index key (for WebSocket subscription)
+const SPOT_KEY_MAP: Record<string, string> = {
+  'NIFTY': 'NSE_INDEX|Nifty 50',
+  'BANKNIFTY': 'NSE_INDEX|Nifty Bank',
+  'FINNIFTY': 'NSE_INDEX|NIFTY FIN SERVICE',
+  'MIDCPNIFTY': 'NSE_INDEX|NIFTY MID SELECT',
+  'SENSEX': 'BSE_INDEX|SENSEX',
+};
+
+const SESSION_TOKEN_KEY = 'optionlogy_upstox_token';
+const PENDING_POSITIONS_KEY = 'mtm_pending_external_positions';
+
+interface MTMAnalyzerPageProps {
+  theme?: 'light' | 'dark';
 }
 
-type LayoutMode = 'side-by-side' | 'top-bottom';
+export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps) {
+  const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]);
+  const [showChart, setShowChart] = useState(true);
+  const [strategyName, setStrategyName] = useState<string>('Strategy 1');
+  const [activeStrategy, setActiveStrategy] = useState<number>(0);
+  const [, setStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
+  const [exitEvents, setExitEvents] = useState<({ timestamp: number; kind: 'target' | 'sl'; slAmount?: number } | null)[]>([]);
 
-export default function MTMAnalyzerPage() {
-  const [positions, setPositions] = useState<Position[]>([]);
-  const [layout, setLayout] = useState<LayoutMode>('side-by-side');
-  const theme = 'dark';
+  // Pending external positions from RatioSpreadAnalyzer
+  const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
 
-  // Resizer state - splitPercent is the % of space given to the first panel (grid)
-  const [splitPercent, setSplitPercent] = useState(50);
-  const [isResizing, setIsResizing] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const gridPanelRef = useRef<HTMLDivElement>(null);
-  const [gridPanelWidth, setGridPanelWidth] = useState(0);
+  // Upstox token from sessionStorage
+  const [upstoxToken, setUpstoxToken] = useState<string>('');
+  const [showTokenModal, setShowTokenModal] = useState(false);
+  const [tokenInput, setTokenInput] = useState('');
 
-  // Extract instrument keys from positions for WebSocket subscription
-  const instrumentKeys = useMemo(() => {
-    return [...new Set(positions.map(p => p.instrumentKey))];
-  }, [positions]);
-
-  // Get token from localStorage (assuming it's stored there)
-  const [token, setToken] = useState<string>('');
+  // Token init
   useEffect(() => {
-    const storedToken = localStorage.getItem('access_token');
-    if (storedToken) {
-      setToken(storedToken);
+    const saved = sessionStorage.getItem(SESSION_TOKEN_KEY);
+    if (saved) {
+      setUpstoxToken(saved);
+    } else {
+      setShowTokenModal(true);
     }
   }, []);
 
-  // Subscribe to WebSocket for live market data
-  const { isConnected } = useOptionChainWebSocket({
-    token,
-    instrumentKeys,
-    enabled: token !== '' && instrumentKeys.length > 0,
-  });
-
-  // Theme colors
-  const bgColor = '#1a1a1a';
-  const cardBg = 'rgba(255, 255, 255, 0.03)';
-  const cardBorder = 'rgba(255, 255, 255, 0.08)';
-  const textColor = '#ffffff';
-  const subtleTextColor = '#9ca3af';
-
-  // Resizer drag handlers
-  const handleResizeMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsResizing(true);
+  // Check for pending positions from RatioSpreadAnalyzer on mount and on focus
+  const consumePending = useCallback(() => {
+    try {
+      const raw = localStorage.getItem(PENDING_POSITIONS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.positions && Array.isArray(parsed.positions) && parsed.positions.length > 0) {
+        setPendingExternal({ positions: parsed.positions, strategyIndex: parsed.strategyIndex ?? -1 });
+        localStorage.removeItem(PENDING_POSITIONS_KEY);
+      }
+    } catch { /* ignore */ }
   }, []);
 
   useEffect(() => {
-    if (!isResizing) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      if (!containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-
-      let percent: number;
-      if (layout === 'side-by-side') {
-        percent = ((e.clientX - rect.left) / rect.width) * 100;
-      } else {
-        percent = ((e.clientY - rect.top) / rect.height) * 100;
-      }
-
-      // Clamp between 15% and 85%
-      setSplitPercent(Math.min(85, Math.max(15, percent)));
-    };
-
-    const handleMouseUp = () => {
-      setIsResizing(false);
-    };
-
-    window.addEventListener('mousemove', handleMouseMove);
-    window.addEventListener('mouseup', handleMouseUp);
-    return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
-      window.removeEventListener('mouseup', handleMouseUp);
-    };
-  }, [isResizing, layout]);
-
-  // Track grid panel width via ResizeObserver so columns can adapt
-  useEffect(() => {
-    if (!gridPanelRef.current) return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        setGridPanelWidth(entry.contentRect.width);
-      }
-    });
-    observer.observe(gridPanelRef.current);
-    return () => observer.disconnect();
-  }, []);
-
-  // Load positions from localStorage on mount
-  useEffect(() => {
-    const stored = localStorage.getItem('mtm-analyzer-positions');
-    if (stored) {
-      try {
-        setPositions(JSON.parse(stored));
-      } catch (e) {
-        console.error('Failed to parse positions from localStorage', e);
-      }
-    }
-
-    // Listen for storage changes from the parent window
+    consumePending();
+    // Also listen for storage events (cross-tab communication)
     const handleStorage = (e: StorageEvent) => {
-      if (e.key === 'mtm-analyzer-positions' && e.newValue) {
-        try {
-          setPositions(JSON.parse(e.newValue));
-        } catch (err) {
-          console.error('Failed to parse updated positions', err);
-        }
+      if (e.key === PENDING_POSITIONS_KEY && e.newValue) {
+        consumePending();
       }
     };
     window.addEventListener('storage', handleStorage);
-    return () => window.removeEventListener('storage', handleStorage);
-  }, []);
-
-  // Define columns for the grid - scale proportionally to available width
-  const columns: GridColumn[] = useMemo(() => {
-    // Base widths (total = 920)
-    const baseColumns = [
-      { id: 'instrument', title: 'Inst', baseWidth: 85 },
-      { id: 'strike', title: 'Strike', baseWidth: 80 },
-      { id: 'lotSize', title: 'Lot', baseWidth: 55 },
-      { id: 'expiry', title: 'Expiry', baseWidth: 100 },
-      { id: 'optionType', title: 'Type', baseWidth: 55 },
-      { id: 'transactionType', title: 'B/S', baseWidth: 55 },
-      { id: 'entryPrice', title: 'Entry ₹', baseWidth: 95 },
-      { id: 'entryDate', title: 'Entry Date', baseWidth: 105 },
-      { id: 'entryTime', title: 'Time', baseWidth: 85 },
-      { id: 'currentLTP', title: 'Current ₹', baseWidth: 95 },
-      { id: 'pnl', title: 'P&L', baseWidth: 110 },
-    ];
-    const baseTotal = baseColumns.reduce((sum, c) => sum + c.baseWidth, 0);
-    // Use available width minus some padding (scrollbar + cell borders)
-    const availableWidth = gridPanelWidth > 0 ? gridPanelWidth - 20 : baseTotal;
-    const scale = availableWidth / baseTotal;
-
-    return baseColumns.map(c => ({
-      id: c.id,
-      title: c.title,
-      width: Math.max(30, Math.floor(c.baseWidth * scale)),
-    }));
-  }, [gridPanelWidth]);
-
-  // Group positions by instrument
-  const groupedPositions = useMemo(() => {
-    const groups: { [key: string]: Position[] } = {};
-    positions.forEach(position => {
-      const instrumentName = position.instrument;
-      if (!groups[instrumentName]) groups[instrumentName] = [];
-      groups[instrumentName].push(position);
-    });
-    return groups;
-  }, [positions]);
-
-  // Calculate P&L for each group
-  const groupPnLs = useMemo(() => {
-    const pnls: { [key: string]: number } = {};
-    Object.entries(groupedPositions).forEach(([instrument, positions]) => {
-      pnls[instrument] = positions.reduce((sum, pos) => sum + pos.pnl, 0);
-    });
-    return pnls;
-  }, [groupedPositions]);
-
-  // Calculate total P&L
-  const totalPnL = useMemo(() => {
-    return positions.reduce((sum, pos) => sum + pos.pnl, 0);
-  }, [positions]);
-
-  const getCellContent = useCallback((groupPositions: Position[]) => {
-    return ([col, row]: Item): any => {
-      const position = groupPositions[row];
-      const column = columns[col];
-
-      if (!position || !column || !column.id) {
-        return { kind: GridCellKind.Text, data: '', displayData: '', allowOverlay: false };
-      }
-
-      const columnId = column.id;
-
-      if (columnId === 'instrument') {
-        return { kind: GridCellKind.Text, data: position.instrument, displayData: position.instrument, allowOverlay: false };
-      }
-      if (columnId === 'strike') {
-        return { kind: GridCellKind.Number, data: position.strike, displayData: position.strike.toString(), allowOverlay: false };
-      }
-      if (columnId === 'lotSize') {
-        return { kind: GridCellKind.Number, data: position.lotSize, displayData: position.lotSize.toString(), allowOverlay: false };
-      }
-      if (columnId === 'expiry') {
-        return { kind: GridCellKind.Text, data: position.expiry, displayData: position.expiry, allowOverlay: false };
-      }
-      if (columnId === 'optionType') {
-        return {
-          kind: GridCellKind.Text, data: position.optionType, displayData: position.optionType, allowOverlay: false,
-          themeOverride: { textDark: position.optionType === 'CE' ? '#3b82f6' : '#ef4444' },
-        };
-      }
-      if (columnId === 'transactionType') {
-        return {
-          kind: GridCellKind.Text, data: position.transactionType, displayData: position.transactionType, allowOverlay: false,
-          themeOverride: { textDark: position.transactionType === 'BUY' ? '#10b981' : '#ef4444' },
-        };
-      }
-      if (columnId === 'entryPrice') {
-        return {
-          kind: GridCellKind.Number, data: position.entryLTP, displayData: `₹${position.entryLTP.toFixed(2)}`, allowOverlay: false,
-          themeOverride: { textDark: '#3b82f6' },
-        };
-      }
-      if (columnId === 'entryDate') {
-        const entryDate = new Date(position.entryDateTime);
-        const dateStr = entryDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-        return { kind: GridCellKind.Text, data: dateStr, displayData: dateStr, allowOverlay: false, themeOverride: { textDark: '#8b5cf6' } };
-      }
-      if (columnId === 'entryTime') {
-        const entryDate = new Date(position.entryDateTime);
-        const timeStr = entryDate.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true });
-        return { kind: GridCellKind.Text, data: timeStr, displayData: timeStr, allowOverlay: false, themeOverride: { textDark: '#8b5cf6' } };
-      }
-      if (columnId === 'currentLTP') {
-        return { kind: GridCellKind.Number, data: position.currentLTP, displayData: `₹${position.currentLTP.toFixed(2)}`, allowOverlay: false };
-      }
-      if (columnId === 'pnl') {
-        const pnlColor = position.pnl >= 0 ? '#10b981' : '#ef4444';
-        const pnlSign = position.pnl >= 0 ? '+' : '';
-        return {
-          kind: GridCellKind.Text, data: position.pnl.toFixed(2), displayData: `${pnlSign}₹${position.pnl.toFixed(2)}`, allowOverlay: false,
-          themeOverride: { textDark: pnlColor },
-        };
-      }
-
-      return { kind: GridCellKind.Text, data: '', displayData: '', allowOverlay: false };
+    // Also check on window focus (same-tab navigation)
+    window.addEventListener('focus', consumePending);
+    return () => {
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('focus', consumePending);
     };
-  }, [columns]);
+  }, [consumePending]);
 
-  // MTM Grid section
-  const renderMTMGrid = () => (
-    <div
-      ref={gridPanelRef}
-      style={{
-        flex: 'none',
-        width: layout === 'side-by-side' ? `${splitPercent}%` : '100%',
-        height: layout === 'top-bottom' ? `${splitPercent}%` : '100%',
-        display: 'flex',
-        flexDirection: 'column',
-        overflow: 'hidden',
-      }}
-    >
-      {/* P&L Summary Header */}
-      <div style={{
-        padding: '0.75rem 1.5rem',
-        borderBottom: `1px solid ${cardBorder}`,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: '2rem',
-        background: cardBg,
-      }}>
-        {/* Total P&L */}
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.1rem' }}>
-          <div style={{ fontSize: '11px', color: subtleTextColor, fontWeight: '500', letterSpacing: '0.5px' }}>TOTAL P&L</div>
-          <div style={{
-            fontSize: '28px', fontWeight: '700',
-            color: totalPnL >= 0 ? '#10b981' : '#ef4444',
-            textShadow: totalPnL >= 0 ? '0 2px 8px rgba(16, 185, 129, 0.3)' : '0 2px 8px rgba(239, 68, 68, 0.3)',
-          }}>
-            {totalPnL >= 0 ? '+' : ''}₹{totalPnL.toFixed(2)}
-          </div>
-        </div>
+  // Derive WebSocket instrument keys from positions
+  const wsInstrumentKeys = useMemo(() => {
+    const keysSet = new Set<string>();
 
-        {/* Group-wise P&L */}
-        {Object.keys(groupedPositions).length > 0 && (
-          <div style={{ display: 'flex', gap: '1.5rem', alignItems: 'center' }}>
-            {Object.entries(groupPnLs).map(([instrument, pnl]) => (
-              <div key={instrument} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.2rem' }}>
-                <div style={{ fontSize: '11px', color: subtleTextColor, fontWeight: '600', letterSpacing: '0.5px' }}>{instrument}</div>
-                <div style={{ fontSize: '18px', fontWeight: '700', color: pnl >= 0 ? '#10b981' : '#ef4444' }}>
-                  {pnl >= 0 ? '+' : ''}₹{pnl.toFixed(2)}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+    // Add all option contract keys from positions
+    mtmPositions.forEach(pos => {
+      if (pos.instrumentKey) keysSet.add(pos.instrumentKey);
+    });
 
-      {/* Data Grid */}
-      <div style={{ flex: 1, overflowY: 'auto', padding: '0.5rem' }}>
-        {positions.length > 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            {Object.entries(groupedPositions).map(([instrument, groupPositions]) => {
-              const groupPnL = groupPnLs[instrument];
-              const rowHeight = 36;
-              const headerHeight = 40;
-              const gridHeight = headerHeight + (groupPositions.length * rowHeight);
+    // Add spot index keys for each unique instrument name
+    const instrumentNames = new Set(mtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
+    instrumentNames.forEach(name => {
+      const spotKey = SPOT_KEY_MAP[name];
+      if (spotKey) keysSet.add(spotKey);
+    });
 
-              return (
-                <div key={instrument} style={{
-                  background: cardBg, borderRadius: '8px', border: `1px solid ${cardBorder}`, overflow: 'hidden'
-                }}>
-                  <div style={{
-                    padding: '0.6rem 1rem',
-                    background: 'rgba(255, 255, 255, 0.04)',
-                    borderBottom: `1px solid ${cardBorder}`,
-                    display: 'flex', justifyContent: 'space-between', alignItems: 'center'
-                  }}>
-                    <div style={{ fontSize: '13px', fontWeight: '600', color: textColor, letterSpacing: '0.3px' }}>{instrument}</div>
-                    <div style={{ fontSize: '14px', fontWeight: '600', color: groupPnL >= 0 ? '#10b981' : '#ef4444' }}>
-                      {groupPnL >= 0 ? '+' : ''}₹{groupPnL.toFixed(2)}
-                    </div>
-                  </div>
-                  <div style={{ height: `${gridHeight}px` }}>
-                    <DataEditor
-                      getCellContent={getCellContent(groupPositions)}
-                      columns={columns}
-                      rows={groupPositions.length}
-                      width="100%"
-                      height="100%"
-                      rowHeight={rowHeight}
-                      headerHeight={headerHeight}
-                      theme={{
-                        accentColor: '#3b82f6',
-                        accentLight: 'rgba(59, 130, 246, 0.1)',
-                        textDark: textColor,
-                        textMedium: subtleTextColor,
-                        textLight: subtleTextColor,
-                        textBubble: textColor,
-                        bgIconHeader: subtleTextColor,
-                        fgIconHeader: textColor,
-                        textHeader: textColor,
-                        textHeaderSelected: textColor,
-                        bgCell: '#0a0a0a',
-                        bgCellMedium: '#111111',
-                        bgHeader: '#1a1a1a',
-                        bgHeaderHasFocus: '#1e1e1e',
-                        bgHeaderHovered: '#1e1e1e',
-                        borderColor: cardBorder,
-                        horizontalBorderColor: cardBorder,
-                        fontFamily: 'Inter, system-ui, sans-serif',
-                        headerFontStyle: '600 13px',
-                        baseFontStyle: '13px',
-                        editorFontSize: '13px',
-                      }}
-                      smoothScrollX={true}
-                      smoothScrollY={true}
-                      rowMarkers="none"
-                      getCellsForSelection={true}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div style={{
-            display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%',
-            color: subtleTextColor, fontSize: '14px', flexDirection: 'column', gap: '0.5rem'
-          }}>
-            <div style={{ fontSize: '48px' }}>📊</div>
-            <div>No positions yet</div>
-            <div style={{ fontSize: '12px' }}>Add positions from the main window</div>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+    return Array.from(keysSet);
+  }, [mtmPositions]);
 
-  // Draggable resizer handle
-  const renderResizer = () => (
-    <div
-      onMouseDown={handleResizeMouseDown}
-      style={{
-        flex: 'none',
-        background: isResizing ? 'rgba(59, 130, 246, 0.5)' : 'rgba(255, 255, 255, 0.08)',
-        cursor: layout === 'side-by-side' ? 'col-resize' : 'row-resize',
-        transition: isResizing ? 'none' : 'background 0.2s',
-        ...(layout === 'side-by-side'
-          ? { width: '5px', height: '100%' }
-          : { height: '5px', width: '100%' }),
-        position: 'relative',
-        zIndex: 5,
-      }}
-      onMouseEnter={(e) => {
-        if (!isResizing) e.currentTarget.style.background = 'rgba(59, 130, 246, 0.4)';
-      }}
-      onMouseLeave={(e) => {
-        if (!isResizing) e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
-      }}
-    />
-  );
+  // Spot instrument keys (just the index keys) for MTMAnalyzer
+  const spotInstrumentKeys = useMemo(() => {
+    const instrumentNames = new Set(mtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
+    return Array.from(instrumentNames)
+      .map(name => SPOT_KEY_MAP[name])
+      .filter(Boolean) as string[];
+  }, [mtmPositions]);
 
-  // MTM Chart section
-  const renderMTMChart = () => (
-    <div style={{
-      flex: 1,
-      display: 'flex',
-      flexDirection: 'column',
-      overflow: 'hidden',
-      minWidth: 0,
-      minHeight: 0,
-    }}>
-      {positions.length > 0 ? (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column' }}>
-          <MTMChartInline positions={positions} theme={theme} />
-        </div>
-      ) : (
-        <div style={{
-          display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%',
-          color: subtleTextColor, fontSize: '14px', flexDirection: 'column', gap: '0.5rem'
-        }}>
-          <div style={{ fontSize: '48px' }}>📈</div>
-          <div>Chart will appear here</div>
-          <div style={{ fontSize: '12px' }}>Add positions from the main window to see charts</div>
-        </div>
-      )}
-    </div>
-  );
+  // WebSocket connection
+  const { isConnected } = useOptionChainWebSocket({
+    token: upstoxToken,
+    instrumentKeys: wsInstrumentKeys,
+    enabled: upstoxToken !== '' && wsInstrumentKeys.length > 0,
+  });
+
+  const bgColor = theme === 'light' ? '#f8f9fa' : '#0a0a0a';
+  const cardBorder = theme === 'light' ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.08)';
+  const subtleTextColor = theme === 'light' ? '#6b7280' : '#9ca3af';
 
   return (
     <div style={{
-      width: '100vw',
-      height: '100vh',
-      background: '#0a0a0a',
       display: 'flex',
       flexDirection: 'column',
-      overflow: 'hidden',
+      height: '100vh',
+      background: bgColor,
+      paddingTop: '50px',
     }}>
-      {/* Top Bar */}
+      {/* Token Modal */}
+      {showTokenModal && (
+        <div style={{
+          position: 'fixed', inset: 0, zIndex: 9000,
+          background: 'rgba(0,0,0,0.75)',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+        }}>
+          <div style={{
+            background: theme === 'dark' ? '#18181b' : '#ffffff',
+            border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.12)'}`,
+            borderRadius: '14px',
+            padding: '32px',
+            width: '460px',
+            maxWidth: '94vw',
+            boxShadow: '0 24px 64px rgba(0,0,0,0.6)',
+          }}>
+            <div style={{ marginBottom: '24px' }}>
+              <div style={{ fontSize: '18px', fontWeight: '700', color: theme === 'dark' ? '#f1f5f9' : '#111827', marginBottom: '6px' }}>
+                Connect to Upstox
+              </div>
+              <div style={{ fontSize: '13px', color: theme === 'dark' ? '#6b7280' : '#9ca3af', lineHeight: '1.5' }}>
+                Enter your Upstox access token to enable live market data.
+              </div>
+            </div>
+            <div style={{ marginBottom: '8px' }}>
+              <label style={{ fontSize: '12px', fontWeight: '600', color: subtleTextColor, display: 'block', marginBottom: '6px', letterSpacing: '0.4px', textTransform: 'uppercase' }}>
+                Access Token
+              </label>
+              <textarea
+                rows={3}
+                placeholder="Paste your Upstox access token here..."
+                value={tokenInput}
+                onChange={e => setTokenInput(e.target.value)}
+                style={{
+                  width: '100%', boxSizing: 'border-box',
+                  background: theme === 'dark' ? '#0f0f12' : '#f9fafb',
+                  border: `1.5px solid ${tokenInput.length > 10 ? 'rgba(59,130,246,0.5)' : (theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.15)')}`,
+                  borderRadius: '8px',
+                  padding: '10px 12px',
+                  fontSize: '12px',
+                  fontFamily: 'monospace',
+                  color: theme === 'dark' ? '#e2e8f0' : '#111827',
+                  resize: 'none',
+                  outline: 'none',
+                }}
+                autoFocus
+                onKeyDown={e => {
+                  if (e.key === 'Enter' && !e.shiftKey && tokenInput.trim().length > 10) {
+                    e.preventDefault();
+                    const token = tokenInput.trim();
+                    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+                    setUpstoxToken(token);
+                    setShowTokenModal(false);
+                    setTokenInput('');
+                  }
+                }}
+              />
+            </div>
+            <div style={{ display: 'flex', gap: '10px', marginTop: '20px' }}>
+              <button
+                onClick={() => {
+                  const token = tokenInput.trim();
+                  if (token.length < 10) return;
+                  sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+                  setUpstoxToken(token);
+                  setShowTokenModal(false);
+                  setTokenInput('');
+                }}
+                disabled={tokenInput.trim().length < 10}
+                style={{
+                  flex: 1, padding: '11px',
+                  background: tokenInput.trim().length >= 10 ? '#2563eb' : 'rgba(37,99,235,0.3)',
+                  border: 'none', borderRadius: '8px',
+                  color: '#fff', fontSize: '14px', fontWeight: '700',
+                  cursor: tokenInput.trim().length >= 10 ? 'pointer' : 'not-allowed',
+                }}
+              >
+                Connect
+              </button>
+              <button
+                onClick={() => setShowTokenModal(false)}
+                style={{
+                  padding: '11px 20px',
+                  background: 'transparent',
+                  border: `1px solid ${theme === 'dark' ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.12)'}`,
+                  borderRadius: '8px',
+                  color: subtleTextColor,
+                  fontSize: '13px', fontWeight: '600',
+                  cursor: 'pointer',
+                }}
+              >
+                Skip
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Status bar */}
       <div style={{
-        padding: '0.5rem 1.5rem',
-        borderBottom: `1px solid ${cardBorder}`,
         display: 'flex',
-        justifyContent: 'space-between',
         alignItems: 'center',
-        background: bgColor,
+        justifyContent: 'space-between',
+        padding: '0 1rem',
+        height: '36px',
+        borderBottom: `1px solid ${cardBorder}`,
+        background: theme === 'dark' ? '#111111' : '#ffffff',
         flexShrink: 0,
       }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
-          <h2 style={{ margin: 0, fontSize: '18px', fontWeight: '600', color: textColor }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <span style={{ fontSize: '12px', fontWeight: '700', color: subtleTextColor, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
             MTM Analyzer
-          </h2>
-          {/* WebSocket Connection Status */}
-          {positions.length > 0 && (
+          </span>
+          <div style={{ width: '1px', height: '18px', background: cardBorder }} />
+          {/* Connection indicator */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
             <div style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.4rem',
-              padding: '4px 10px',
-              background: isConnected ? 'rgba(16, 185, 129, 0.1)' : 'rgba(239, 68, 68, 0.1)',
-              border: `1px solid ${isConnected ? 'rgba(16, 185, 129, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`,
-              borderRadius: '6px',
-            }}>
-              <div style={{
-                width: '8px',
-                height: '8px',
-                borderRadius: '50%',
-                background: isConnected ? '#10b981' : '#ef4444',
-                boxShadow: isConnected ? '0 0 8px rgba(16, 185, 129, 0.6)' : '0 0 8px rgba(239, 68, 68, 0.6)',
-              }} />
-              <span style={{ fontSize: '11px', color: isConnected ? '#10b981' : '#ef4444', fontWeight: '600' }}>
-                {isConnected ? 'LIVE' : 'DISCONNECTED'}
-              </span>
-            </div>
-          )}
+              width: '6px', height: '6px', borderRadius: '50%',
+              background: isConnected ? '#34c759' : '#ff3b30',
+              boxShadow: isConnected ? '0 0 6px rgba(52,199,89,0.6)' : '0 0 6px rgba(255,59,48,0.6)',
+            }} />
+            <span style={{ fontSize: '11px', color: isConnected ? '#34c759' : '#ff3b30', fontWeight: '500' }}>
+              {isConnected ? 'Live' : 'Offline'}
+            </span>
+          </div>
+          <div style={{ width: '1px', height: '18px', background: cardBorder }} />
+          <span style={{ fontSize: '11px', color: subtleTextColor }}>
+            {wsInstrumentKeys.length} keys subscribed
+          </span>
         </div>
-
-        {/* Layout Toggle */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          <span style={{ fontSize: '12px', color: subtleTextColor }}>Layout:</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {/* Token button */}
           <button
-            onClick={() => setLayout('side-by-side')}
+            onClick={() => { setTokenInput(upstoxToken); setShowTokenModal(true); }}
+            title={upstoxToken ? 'Token active' : 'Set token'}
             style={{
-              padding: '4px 10px',
-              background: layout === 'side-by-side' ? 'rgba(59, 130, 246, 0.2)' : 'transparent',
-              border: `1px solid ${layout === 'side-by-side' ? 'rgba(59, 130, 246, 0.4)' : cardBorder}`,
-              borderRadius: '4px',
-              color: layout === 'side-by-side' ? '#3b82f6' : subtleTextColor,
-              fontSize: '12px',
-              fontWeight: '500',
+              display: 'flex', alignItems: 'center', gap: '5px',
+              padding: '4px 8px',
+              background: 'transparent',
+              border: `1px solid ${upstoxToken ? 'rgba(59,130,246,0.35)' : 'rgba(239,68,68,0.4)'}`,
+              borderRadius: '5px',
+              color: upstoxToken ? '#3b82f6' : '#ef4444',
+              fontSize: '11px', fontWeight: '600',
               cursor: 'pointer',
-              transition: 'all 0.2s',
             }}
           >
-            Side by Side
+            {upstoxToken ? 'Token' : 'Set Token'}
           </button>
+          {/* Chart toggle */}
           <button
-            onClick={() => setLayout('top-bottom')}
+            onClick={() => setShowChart(!showChart)}
             style={{
               padding: '4px 10px',
-              background: layout === 'top-bottom' ? 'rgba(59, 130, 246, 0.2)' : 'transparent',
-              border: `1px solid ${layout === 'top-bottom' ? 'rgba(59, 130, 246, 0.4)' : cardBorder}`,
-              borderRadius: '4px',
-              color: layout === 'top-bottom' ? '#3b82f6' : subtleTextColor,
-              fontSize: '12px',
-              fontWeight: '500',
+              background: showChart ? 'rgba(59,130,246,0.15)' : 'transparent',
+              border: `1px solid ${showChart ? 'rgba(59,130,246,0.4)' : cardBorder}`,
+              borderRadius: '5px',
+              color: showChart ? '#3b82f6' : subtleTextColor,
+              fontSize: '11px', fontWeight: '600',
               cursor: 'pointer',
-              transition: 'all 0.2s',
             }}
           >
-            Top / Bottom
+            {showChart ? 'Hide Chart' : 'Show Chart'}
           </button>
         </div>
       </div>
 
-      {/* Content Area */}
-      <div
-        ref={containerRef}
-        style={{
-          flex: 1,
-          display: 'flex',
-          flexDirection: layout === 'side-by-side' ? 'row' : 'column',
-          overflow: 'hidden',
-          userSelect: isResizing ? 'none' : 'auto',
-        }}
-      >
-        {renderMTMGrid()}
-        {renderResizer()}
-        {renderMTMChart()}
+      {/* Main content: MTMAnalyzer left, MTMChart right */}
+      <div style={{ flex: 1, overflow: 'hidden' }}>
+        <Group orientation="horizontal">
+          {/* Left: MTMAnalyzer — gets 60% by default */}
+          <Panel defaultSize={showChart ? 60 : 100} minSize={30}>
+            <div style={{ height: '100%', overflow: 'auto' }}>
+              <MTMAnalyzer
+                theme={theme}
+                isOpen={true}
+                onClose={() => {}}
+                embedded={true}
+                onOpenChart={() => setShowChart(true)}
+                onPositionsChange={setMtmPositions}
+                externalPositions={pendingExternal}
+                onExternalPositionsConsumed={() => setPendingExternal(null)}
+                onStrategyCountChange={setStrategyCount}
+                onStrategyNameChange={setStrategyName}
+                spotInstrumentKeys={spotInstrumentKeys}
+                onExitEvent={(e) => setExitEvents(prev => {
+                  const next = [...prev];
+                  if (e) {
+                    next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind, ...(e.slAmount ? { slAmount: e.slAmount } : {}) };
+                  } else {
+                    next.fill(null);
+                  }
+                  return next;
+                })}
+                onActiveStrategyChange={setActiveStrategy}
+              />
+            </div>
+          </Panel>
+
+          {/* Conditional: Chart panel — right 40% */}
+          {showChart && (
+            <>
+              <Separator style={{
+                width: '8px',
+                background: theme === 'light' ? '#e5e7eb' : '#374151',
+                cursor: 'col-resize',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                transition: 'background 0.2s ease',
+              }}>
+                <div style={{
+                  width: '4px',
+                  height: '40px',
+                  background: theme === 'light' ? '#9ca3af' : '#6b7280',
+                  borderRadius: '2px',
+                }} />
+              </Separator>
+
+              <Panel defaultSize={40} minSize={20}>
+                <div style={{ height: '100%', overflow: 'hidden', position: 'relative' }}>
+                  <MTMChart
+                    key={activeStrategy}
+                    positions={mtmPositions}
+                    theme={theme}
+                    embedded={true}
+                    strategyName={strategyName}
+                    exitEvent={exitEvents[activeStrategy] ?? undefined}
+                  />
+                </div>
+              </Panel>
+            </>
+          )}
+        </Group>
       </div>
     </div>
   );

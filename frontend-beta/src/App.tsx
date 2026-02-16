@@ -8,11 +8,13 @@ import OptionChain from './components/OptionChain'
 import RatioSpreadAnalyzer from './components/RatioSpreadAnalyzer'
 import Profile from './components/Profile'
 import OIPane from './components/OIPane'
+import MTMAnalyzerPage from './components/MTMAnalyzerPage'
 
 export type AnalyzerTab = 'spread' | 'ratiospread' | 'exposure'
+export type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm'
 
 function App() {
-  const [currentView, setCurrentView] = useState<'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane'>('home')
+  const [currentView, setCurrentView] = useState<ViewType>('home')
   const [analyzerTab, setAnalyzerTab] = useState<AnalyzerTab>('spread')
   const [isMcxEnabled, setIsMcxEnabled] = useState(false)
   const [theme, setTheme] = useState<'light' | 'dark'>('dark')
@@ -75,7 +77,7 @@ function App() {
             {/* Tab content — sub-components have paddingTop:50px for navbar; add 40px more for sub-tab bar */}
             <div style={{ flex: 1, overflow: 'hidden', paddingTop: '40px' }}>
               {analyzerTab === 'spread' && <SpreadAnalyzer theme={theme} />}
-              {analyzerTab === 'ratiospread' && <RatioSpreadAnalyzer theme={theme} />}
+              {analyzerTab === 'ratiospread' && <RatioSpreadAnalyzer theme={theme} onNavigate={setCurrentView} />}
               {analyzerTab === 'exposure' && <ExposureAnalyzer theme={theme} />}
             </div>
           </div>
@@ -84,6 +86,8 @@ function App() {
         return <OptionChain theme={theme} />
       case 'profile':
         return <Profile theme={theme} />
+      case 'mtm':
+        return <MTMAnalyzerPage theme={theme} />
       case 'oipane':
         return <OIPane theme={theme} />
       default:

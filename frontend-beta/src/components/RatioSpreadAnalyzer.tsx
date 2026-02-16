@@ -7,6 +7,7 @@ import MTMAnalyzer, { Position as MTMPosition, INITIAL_STRATEGY_COUNT } from './
 import MTMChart from './MTMChart';
 import { Panel, Group, Separator } from 'react-resizable-panels';
 import { BasketOrderPanel, ExecuteDestinationModal, useBasketOrder } from './BasketOrder';
+import type { ViewType } from '../App';
 
 // Helper function to get spot index key based on instrument
 const getSpotIndexKey = (instrumentKey: string): string => {
@@ -103,6 +104,7 @@ interface StrikePriceData {
 
 interface RatioSpreadAnalyzerProps {
   theme?: 'light' | 'dark';
+  onNavigate?: (view: ViewType) => void;
 }
 
 interface InstrumentConfig {
@@ -116,8 +118,9 @@ interface SelectedInstrumentConfig {
 }
 
 const SESSION_TOKEN_KEY = 'optionlogy_upstox_token';
+const RATIO_SPREAD_CFG_KEY = 'optionlogy_ratio_spread_cfg';
 
-export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnalyzerProps = {}) {
+export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: RatioSpreadAnalyzerProps = {}) {
   // Theme colors
   const bgColor = theme === 'light' ? '#f8f9fa' : '#0a0a0a';
   const cardBg = theme === 'light' ? 'rgba(0, 0, 0, 0.03)' : 'rgba(255, 255, 255, 0.03)';
@@ -177,7 +180,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
   const [mtmStrategyCount, setMtmStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
   const [mtmStrategyName, setMtmStrategyName] = useState<string>('Strategy 1');
   const [mtmActiveStrategy, setMtmActiveStrategy] = useState<number>(0);
-  const [mtmExitEvents, setMtmExitEvents] = useState<({ timestamp: number; kind: 'target' | 'sl' } | null)[]>([]);
+  const [mtmExitEvents, setMtmExitEvents] = useState<({ timestamp: number; kind: 'target' | 'sl'; slAmount?: number } | null)[]>([]);
   // Pending direct-to-MTM order waiting for strategy destination selection
   const [pendingMtmOrder, setPendingMtmOrder] = useState<{
     instrument: string;
@@ -242,6 +245,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
           )?.instrumentKey ?? selectedInstruments[0]?.instrumentKey ?? ''
         );
         const entrySpotPrice = spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined;
+        const optMd = storeData.get(item.instrumentKey);
         return {
           id: `${now}-${i}-${Math.random()}`,
           instrument: item.instrument,
@@ -257,6 +261,11 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
           pnl: 0,
           entryDateTime: now,
           entrySpotPrice,
+          entryDelta: optMd?.delta || undefined,
+          entryGamma: optMd?.gamma || undefined,
+          entryTheta: optMd?.theta || undefined,
+          entryVega: optMd?.vega || undefined,
+          entryIV: optMd?.iv || undefined,
         } as MTMPosition;
       });
     };
@@ -300,13 +309,25 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                 getDisplayName(inst.instrumentKey) === item.instrument
               )?.instrumentKey ?? selectedInstruments[0]?.instrumentKey ?? ''
             );
-            const atMs = item.entryDateTime ?? now;
-            const [fetchedLtp, fetchedSpot] = await Promise.all([
-              needsLtp ? fetchCandleClose(item.instrumentKey, atMs) : Promise.resolve(undefined),
-              (spotKey && !item.entrySpotPrice) ? fetchCandleClose(spotKey, atMs) : Promise.resolve(undefined),
-            ]);
-            const entryLTP = item.price > 0 ? item.price : (fetchedLtp ?? liveLTP);
-            const entrySpotPrice = item.entrySpotPrice ?? fetchedSpot ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+            // Only fetch historical candles when there is an explicit historical entryDateTime.
+            // For live MARKET orders (no entryDateTime), use the live store LTP directly to
+            // avoid getting the last completed 1-min candle close which is always stale.
+            const isHistorical = !!item.entryDateTime;
+            let entryLTP: number;
+            let entrySpotPrice: number | undefined;
+            if (isHistorical) {
+              const atMs = item.entryDateTime!;
+              const [fetchedLtp, fetchedSpot] = await Promise.all([
+                needsLtp ? fetchCandleClose(item.instrumentKey, atMs) : Promise.resolve(undefined),
+                (spotKey && !item.entrySpotPrice) ? fetchCandleClose(spotKey, atMs) : Promise.resolve(undefined),
+              ]);
+              entryLTP = item.price > 0 ? item.price : (fetchedLtp ?? liveLTP);
+              entrySpotPrice = item.entrySpotPrice ?? fetchedSpot ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+            } else {
+              // Live order — use the freshest store LTP, no candle fetch
+              entryLTP = item.price > 0 ? item.price : liveLTP;
+              entrySpotPrice = item.entrySpotPrice ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+            }
             return { item, entryLTP, entrySpotPrice, entryDateTime: item.entryDateTime };
           })
         );
@@ -314,6 +335,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
         const newPositions: MTMPosition[] = results.map(({ item, entryLTP, entrySpotPrice, entryDateTime }, i) => {
           const storeDataNow = useMarketDataStore.getState().marketData;
           const currentLTP = storeDataNow.get(item.instrumentKey)?.ltp ?? entryLTP;
+          const optMd = storeDataNow.get(item.instrumentKey);
           const qty = item.lots * item.lotSize;
           const pnl = item.transactionType === 'BUY'
             ? (currentLTP - entryLTP) * qty
@@ -333,16 +355,46 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
             pnl,
             entryDateTime: entryDateTime ?? now,
             entrySpotPrice,
+            entryDelta: optMd?.delta || undefined,
+            entryGamma: optMd?.gamma || undefined,
+            entryTheta: optMd?.theta || undefined,
+            entryVega: optMd?.vega || undefined,
+            entryIV: optMd?.iv || undefined,
           };
         });
 
-        setPendingExternal({ positions: newPositions, strategyIndex });
-        setShowMTMAnalyzer(true);
+        // Write to localStorage for standalone MTM page
+        try {
+          localStorage.setItem('mtm_pending_external_positions', JSON.stringify({
+            positions: newPositions,
+            strategyIndex,
+            timestamp: Date.now(),
+          }));
+        } catch { /* ignore */ }
+
+        if (onNavigate) {
+          onNavigate('mtm');
+        } else {
+          setPendingExternal({ positions: newPositions, strategyIndex });
+          setShowMTMAnalyzer(true);
+        }
       } catch {
         // Candle fetch failed — fall back to live store data so positions always get created
         const fallbackPositions = buildPositionsFromStore();
-        setPendingExternal({ positions: fallbackPositions, strategyIndex });
-        setShowMTMAnalyzer(true);
+        try {
+          localStorage.setItem('mtm_pending_external_positions', JSON.stringify({
+            positions: fallbackPositions,
+            strategyIndex,
+            timestamp: Date.now(),
+          }));
+        } catch { /* ignore */ }
+
+        if (onNavigate) {
+          onNavigate('mtm');
+        } else {
+          setPendingExternal({ positions: fallbackPositions, strategyIndex });
+          setShowMTMAnalyzer(true);
+        }
       }
     })();
   }, mtmStrategyCount);
@@ -570,6 +622,56 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
           const configs: InstrumentConfig[] = result.data.configs;
           setInstruments(configs);
           console.log('RatioSpreadAnalyzer - ✅ Instruments set:', configs.length, 'items');
+
+          // Build available expiries map for all configs
+          const newAvailableExpiries: { [key: string]: string[] } = {};
+          configs.forEach(c => { newAvailableExpiries[c.instrument_key] = c.expiry_dates; });
+          setAvailableExpiries(newAvailableExpiries);
+
+          // Try to restore saved selection from localStorage
+          let restored = false;
+          try {
+            const saved = localStorage.getItem(RATIO_SPREAD_CFG_KEY);
+            if (saved) {
+              const parsed: SelectedInstrumentConfig[] = JSON.parse(saved);
+              // Validate: both slots must reference instruments that still exist
+              const allKeys = new Set(configs.map(c => c.instrument_key));
+              const valid = Array.isArray(parsed) && parsed.length === 2 &&
+                parsed.every(p => p.instrumentKey && allKeys.has(p.instrumentKey));
+              if (valid) {
+                // Filter expiries to only those still available
+                const validated = parsed.map(p => {
+                  const available = newAvailableExpiries[p.instrumentKey] ?? [];
+                  return {
+                    instrumentKey: p.instrumentKey,
+                    expiries: [
+                      available.includes(p.expiries[0]) ? p.expiries[0] : (available[0] ?? ''),
+                      available.includes(p.expiries[1]) ? p.expiries[1] : (available[1] ?? ''),
+                    ],
+                  };
+                });
+                setSelectedInstruments(validated);
+                restored = true;
+                console.log('RatioSpreadAnalyzer - ✅ Restored selection from localStorage');
+              }
+            }
+          } catch { /* ignore parse errors */ }
+
+          if (!restored) {
+            // Auto-select: instrument 1 = first config, instrument 2 = second config (fallback to first)
+            const config1 = configs[0];
+            const config2 = configs[1] ?? configs[0];
+            setSelectedInstruments([
+              {
+                instrumentKey: config1?.instrument_key ?? '',
+                expiries: [config1?.expiry_dates[0] ?? '', config1?.expiry_dates[1] ?? ''],
+              },
+              {
+                instrumentKey: config2?.instrument_key ?? '',
+                expiries: [config2?.expiry_dates[0] ?? '', config2?.expiry_dates[1] ?? ''],
+              },
+            ]);
+          }
         } else {
           console.error('RatioSpreadAnalyzer - Failed to load instrument configurations');
         }
@@ -586,6 +688,17 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     console.log('📊 RatioSpreadAnalyzer - Instruments state changed:', instruments);
     console.log('📊 RatioSpreadAnalyzer - Instruments count:', instruments.length);
   }, [instruments]);
+
+  // Save selection to localStorage whenever user changes instrument or expiry
+  useEffect(() => {
+    // Only save when instruments are loaded and at least one slot has a real selection
+    if (instruments.length === 0) return;
+    const hasSelection = selectedInstruments.some(i => i.instrumentKey !== '');
+    if (!hasSelection) return;
+    try {
+      localStorage.setItem(RATIO_SPREAD_CFG_KEY, JSON.stringify(selectedInstruments));
+    } catch { /* ignore storage errors */ }
+  }, [selectedInstruments, instruments.length]);
 
   // Token init — check sessionStorage first, else show modal
   useEffect(() => {
@@ -2042,6 +2155,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
     const initialPnl = pendingMtmOrder.transactionType === 'BUY'
       ? (liveLTP - finalEntryLTP) * qty
       : (finalEntryLTP - liveLTP) * qty;
+    const optMd = storeData.get(pendingMtmOrder.instrumentKey);
     const position: MTMPosition = {
       id: `${now}-${Math.random()}`,
       instrument: pendingMtmOrder.instrument,
@@ -2057,11 +2171,31 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
       pnl: initialPnl,
       entryDateTime: finalEntryDateTime,
       entrySpotPrice,
+      entryDelta: optMd?.delta || undefined,
+      entryGamma: optMd?.gamma || undefined,
+      entryTheta: optMd?.theta || undefined,
+      entryVega: optMd?.vega || undefined,
+      entryIV: optMd?.iv || undefined,
     };
-    setPendingExternal({ positions: [position], strategyIndex });
-    setShowMTMAnalyzer(true);
+    // Write to localStorage for the standalone MTM page to pick up
+    try {
+      localStorage.setItem('mtm_pending_external_positions', JSON.stringify({
+        positions: [position],
+        strategyIndex,
+        timestamp: now,
+      }));
+    } catch { /* ignore storage errors */ }
+
+    // Navigate to standalone MTM page if onNavigate is available
+    if (onNavigate) {
+      onNavigate('mtm');
+    } else {
+      // Fallback: use embedded MTMAnalyzer
+      setPendingExternal({ positions: [position], strategyIndex });
+      setShowMTMAnalyzer(true);
+    }
     setPendingMtmOrder(null);
-  }, [pendingMtmOrder, selectedInstruments]);
+  }, [pendingMtmOrder, selectedInstruments, onNavigate]);
 
   // Handle Send to Basket action (BUY or SELL based on selectedTransactionType)
   const handleSendToBasket = useCallback(async () => {
@@ -2996,7 +3130,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                 onStrategyCountChange={setMtmStrategyCount}
                 onStrategyNameChange={setMtmStrategyName}
                 spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
-                onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind }; } else { next.fill(null); } return next; })}
+                onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind, ...(e.slAmount ? { slAmount: e.slAmount } : {}) }; } else { next.fill(null); } return next; })}
                 onActiveStrategyChange={setMtmActiveStrategy}
               />
             </div>
@@ -3046,7 +3180,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                           onStrategyCountChange={setMtmStrategyCount}
                           onStrategyNameChange={setMtmStrategyName}
                           spotInstrumentKeys={selectedInstruments.map(i => i.instrumentKey).filter(Boolean)}
-                          onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind }; } else { next.fill(null); } return next; })}
+                          onExitEvent={(e) => setMtmExitEvents(prev => { const next = [...prev]; if (e) { next[e.tabIdx] = { timestamp: e.timestamp, kind: e.kind, ...(e.slAmount ? { slAmount: e.slAmount } : {}) }; } else { next.fill(null); } return next; })}
                           onActiveStrategyChange={setMtmActiveStrategy}
                         />
                       </div>
@@ -3109,7 +3243,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark' }: RatioSpreadAnaly
                             >
                               ✕ Close Chart
                             </button>
-                            <MTMChart positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvents[mtmActiveStrategy] ?? undefined} />
+                            <MTMChart key={mtmActiveStrategy} positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvents[mtmActiveStrategy] ?? undefined} />
                           </div>
                         </Panel>
                       </>
