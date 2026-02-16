@@ -22,6 +22,7 @@ interface MTMAnalyzerPageProps {
 
 export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps) {
   const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]);
+  const [allMtmPositions, setAllMtmPositions] = useState<MTMPosition[]>([]); // all tabs, for WS subscription
   const [showChart, setShowChart] = useState(true);
   const [strategyName, setStrategyName] = useState<string>('Strategy 1');
   const [activeStrategy, setActiveStrategy] = useState<number>(0);
@@ -76,32 +77,31 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
     };
   }, [consumePending]);
 
-  // Derive WebSocket instrument keys from positions
+  // Derive WebSocket instrument keys from ALL strategy tabs' positions
   const wsInstrumentKeys = useMemo(() => {
     const keysSet = new Set<string>();
 
-    // Add all option contract keys from positions
-    mtmPositions.forEach(pos => {
+    allMtmPositions.forEach(pos => {
       if (pos.instrumentKey) keysSet.add(pos.instrumentKey);
     });
 
-    // Add spot index keys for each unique instrument name
-    const instrumentNames = new Set(mtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
+    // Add spot index keys for each unique instrument name across all tabs
+    const instrumentNames = new Set(allMtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
     instrumentNames.forEach(name => {
       const spotKey = SPOT_KEY_MAP[name];
       if (spotKey) keysSet.add(spotKey);
     });
 
     return Array.from(keysSet);
-  }, [mtmPositions]);
+  }, [allMtmPositions]);
 
   // Spot instrument keys (just the index keys) for MTMAnalyzer
   const spotInstrumentKeys = useMemo(() => {
-    const instrumentNames = new Set(mtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
+    const instrumentNames = new Set(allMtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
     return Array.from(instrumentNames)
       .map(name => SPOT_KEY_MAP[name])
       .filter(Boolean) as string[];
-  }, [mtmPositions]);
+  }, [allMtmPositions]);
 
   // WebSocket connection
   const { isConnected } = useOptionChainWebSocket({
@@ -301,6 +301,7 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
                 embedded={true}
                 onOpenChart={() => setShowChart(true)}
                 onPositionsChange={setMtmPositions}
+                onAllPositionsChange={setAllMtmPositions}
                 externalPositions={pendingExternal}
                 onExternalPositionsConsumed={() => setPendingExternal(null)}
                 onStrategyCountChange={setStrategyCount}
@@ -343,7 +344,7 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
               <Panel defaultSize={40} minSize={20}>
                 <div style={{ height: '100%', overflow: 'hidden', position: 'relative' }}>
                   <MTMChart
-                    key={activeStrategy}
+                    strategyId={activeStrategy}
                     positions={mtmPositions}
                     theme={theme}
                     embedded={true}

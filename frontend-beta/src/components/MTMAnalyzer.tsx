@@ -55,7 +55,8 @@ interface MTMAnalyzerProps {
   } | null;
   embedded?: boolean; // New prop to control embedded vs modal rendering
   onOpenChart?: () => void; // Callback to open chart in parent
-  onPositionsChange?: (positions: Position[]) => void; // Callback to sync positions to parent
+  onPositionsChange?: (positions: Position[]) => void; // Callback to sync active tab positions to parent
+  onAllPositionsChange?: (positions: Position[]) => void; // Callback to sync ALL tabs' positions (for WS subscription)
   onOrderProcessed?: () => void; // Callback when orderData has been processed
   // strategyIndex: -1 = active tab, 0+ = specific strategy slot (auto-creates new tab if needed)
   externalPositions?: { positions: Position[]; strategyIndex: number } | null;
@@ -75,6 +76,7 @@ export default function MTMAnalyzer({
   embedded = false,
   onOpenChart,
   onPositionsChange,
+  onAllPositionsChange,
   onOrderProcessed,
   externalPositions,
   onExternalPositionsConsumed,
@@ -324,11 +326,12 @@ export default function MTMAnalyzer({
     if (onPositionsChange) {
       onPositionsChange(positions);
     }
+    onAllPositionsChange?.(strategyPositions.flat());
     if (onStrategyNameChange) {
       onStrategyNameChange(strategyNames[activeStrategy] ?? '');
     }
     onActiveStrategyChange?.(activeStrategy);
-  }, [strategyPositions, strategyNames, tabTP, tabSL, tabTpslTriggered, tabTpslTriggeredAt, activeStrategy, onPositionsChange, onStrategyNameChange, onActiveStrategyChange]);
+  }, [strategyPositions, strategyNames, tabTP, tabSL, tabTpslTriggered, tabTpslTriggeredAt, activeStrategy, onPositionsChange, onAllPositionsChange, onStrategyNameChange, onActiveStrategyChange]);
 
   // Show order dialog when orderData prop changes
   useEffect(() => {
@@ -371,6 +374,43 @@ export default function MTMAnalyzer({
   // Append positions pushed in from outside (e.g. basket execute)
   const lastConsumedExternalRef = useRef<typeof externalPositions>(null);
   const tabsScrollRef = useRef<HTMLDivElement>(null);
+
+  // 60fps smooth scroll for the main grid container
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    let targetY = el.scrollTop;
+    let currentY = el.scrollTop;
+    let rafId: number | null = null;
+
+    const animate = () => {
+      const diff = targetY - currentY;
+      if (Math.abs(diff) < 0.5) {
+        currentY = targetY;
+        el.scrollTop = currentY;
+        rafId = null;
+        return;
+      }
+      currentY += diff * 0.12; // easing factor — lower = smoother/slower
+      el.scrollTop = currentY;
+      rafId = requestAnimationFrame(animate);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      targetY = Math.max(0, Math.min(el.scrollHeight - el.clientHeight, targetY + e.deltaY));
+      if (rafId === null) {
+        rafId = requestAnimationFrame(animate);
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, []);
   useEffect(() => {
     if (!externalPositions || externalPositions.positions.length === 0) return;
     if (externalPositions === lastConsumedExternalRef.current) return;
@@ -413,49 +453,100 @@ export default function MTMAnalyzer({
     });
   }, [externalPositions, pushToast]);
 
-  // Define columns for the grid - optimized widths to fit without scrolling
-  const columns: GridColumn[] = useMemo(() => [
-    { id: 'instrument', title: 'Inst', width: 75 },
-    { id: 'strike', title: 'Strike', width: 70 },
-    { id: 'lotSize', title: 'Lot', width: 50 },
-    { id: 'expiry', title: 'Expiry', width: 90 },
-    { id: 'optionType', title: 'Type', width: 50 },
-    { id: 'transactionType', title: 'B/S', width: 50 },
-    { id: 'entryPrice', title: 'Entry ₹', width: 85 },
-    { id: 'entrySpot', title: 'Spot @Entry', width: 90 },
-    { id: 'entryDate', title: 'Entry Date', width: 95 },
-    { id: 'entryTime', title: 'Time', width: 80 },
-    { id: 'currentLTP', title: 'Current ₹', width: 85 },
-    { id: 'pnl', title: 'P&L', width: 100 },
-    { id: 'delete', title: '', width: 45 }, // Delete button column
-  ], []);
+  // Estimate pixel width for a text string at 13px Inter (avg ~7.5px/char) + 16px padding
+  const measureText = useCallback((text: string, minWidth: number): number => {
+    return Math.max(minWidth, Math.ceil(text.length * 7.5) + 16);
+  }, []);
 
-  // Greeks columns — one column per value (Entry / Current / Diff) per greek
-  const greeksColumns: GridColumn[] = useMemo(() => [
-    { id: 'instrument', title: 'Inst', width: 58 },
-    { id: 'strike', title: 'Strike', width: 65 },
-    { id: 'lotSize', title: 'Lot', width: 40 },
-    { id: 'optionType', title: 'Type', width: 40 },
-    { id: 'transactionType', title: 'B/S', width: 40 },
-    { id: 'entryPrice', title: 'Entry ₹', width: 75 },
-    { id: 'currentLTP', title: 'LTP ₹', width: 70 },
-    { id: 'pnl', title: 'MTM', width: 75 },
-    { id: 'deltaEntry',   title: 'Δ Entry',   width: 68, group: 'Delta' },
-    { id: 'deltaCurrent', title: 'Δ Current', width: 68, group: 'Delta' },
-    { id: 'deltaDiff',    title: 'Δ Chg',     width: 65, group: 'Delta' },
-    { id: 'thetaEntry',   title: 'Θ Entry',   width: 68, group: 'Theta' },
-    { id: 'thetaCurrent', title: 'Θ Current', width: 68, group: 'Theta' },
-    { id: 'thetaDiff',    title: 'Θ Chg',     width: 65, group: 'Theta' },
-    { id: 'vegaEntry',    title: 'V Entry',   width: 68, group: 'Vega' },
-    { id: 'vegaCurrent',  title: 'V Current', width: 68, group: 'Vega' },
-    { id: 'vegaDiff',     title: 'V Chg',     width: 65, group: 'Vega' },
-    { id: 'ivEntry',      title: 'IV Entry',  width: 68, group: 'IV' },
-    { id: 'ivCurrent',    title: 'IV Current',width: 68, group: 'IV' },
-    { id: 'ivDiff',       title: 'IV Chg',    width: 65, group: 'IV' },
-    { id: 'gammaEntry',   title: 'Γ Entry',   width: 72, group: 'Gamma' },
-    { id: 'gammaCurrent', title: 'Γ Current', width: 72, group: 'Gamma' },
-    { id: 'gammaDiff',    title: 'Γ Chg',     width: 68, group: 'Gamma' },
-  ], []);
+  // Compute auto-widths for normal columns based on actual position data
+  const columns: GridColumn[] = useMemo(() => {
+    const pw = (id: string, title: string, minW: number): number => {
+      let maxW = measureText(title, minW);
+      positions.forEach(pos => {
+        let val = '';
+        if (id === 'instrument') val = pos.instrument;
+        else if (id === 'strike') val = pos.strike.toString();
+        else if (id === 'lotSize') val = pos.lotSize.toString();
+        else if (id === 'expiry') val = pos.expiry;
+        else if (id === 'optionType') val = pos.optionType;
+        else if (id === 'transactionType') val = pos.transactionType;
+        else if (id === 'entryPrice') val = pos.entryLTP.toFixed(2);
+        else if (id === 'entrySpot') val = pos.entrySpotPrice ? pos.entrySpotPrice.toFixed(2) : '';
+        else if (id === 'entryDate') val = new Date(pos.entryDateTime).toLocaleDateString('en-IN');
+        else if (id === 'entryTime') val = new Date(pos.entryDateTime).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
+        else if (id === 'currentLTP') val = pos.currentLTP.toFixed(2);
+        else if (id === 'pnl') val = (pos.pnl >= 0 ? '+₹' : '-₹') + Math.abs(pos.pnl).toFixed(2);
+        maxW = Math.max(maxW, measureText(val, minW));
+      });
+      return maxW;
+    };
+    return [
+      { id: 'instrument', title: 'Inst', width: pw('instrument', 'Inst', 70) },
+      { id: 'strike', title: 'Strike', width: pw('strike', 'Strike', 65) },
+      { id: 'lotSize', title: 'Lot', width: pw('lotSize', 'Lot', 45) },
+      { id: 'expiry', title: 'Expiry', width: pw('expiry', 'Expiry', 85) },
+      { id: 'optionType', title: 'Type', width: pw('optionType', 'Type', 45) },
+      { id: 'transactionType', title: 'B/S', width: pw('transactionType', 'B/S', 45) },
+      { id: 'entryPrice', title: 'Entry ₹', width: pw('entryPrice', 'Entry ₹', 75) },
+      { id: 'entrySpot', title: 'Spot @Entry', width: pw('entrySpot', 'Spot @Entry', 88) },
+      { id: 'entryDate', title: 'Entry Date', width: pw('entryDate', 'Entry Date', 90) },
+      { id: 'entryTime', title: 'Time', width: pw('entryTime', 'Time', 70) },
+      { id: 'currentLTP', title: 'Current ₹', width: pw('currentLTP', 'Current ₹', 80) },
+      { id: 'pnl', title: 'P&L', width: pw('pnl', 'P&L', 90) },
+      { id: 'delete', title: '', width: 45 },
+    ];
+  }, [positions, measureText]);
+
+  // Compute auto-widths for Greeks columns based on position data only (not live ticks to avoid flickering)
+  const greeksColumns: GridColumn[] = useMemo(() => {
+    const pw = (id: string, title: string, minW: number, group?: string): GridColumn => {
+      let maxW = measureText(title, minW);
+      positions.forEach(pos => {
+        let val = '';
+        if (id === 'instrument') val = pos.instrument;
+        else if (id === 'strike') val = pos.strike.toString();
+        else if (id === 'lotSize') val = pos.lotSize.toString();
+        else if (id === 'optionType') val = pos.optionType;
+        else if (id === 'transactionType') val = pos.transactionType;
+        else if (id === 'entryPrice') val = pos.entryLTP.toFixed(2);
+        else if (id === 'currentLTP') val = pos.currentLTP.toFixed(2);
+        else if (id === 'pnl') val = (pos.pnl >= 0 ? '+' : '') + pos.pnl.toFixed(2);
+        else if (id === 'deltaEntry') val = pos.entryDelta !== undefined ? pos.entryDelta.toFixed(3) : '';
+        else if (id === 'thetaEntry') val = pos.entryTheta !== undefined ? pos.entryTheta.toFixed(2) : '';
+        else if (id === 'vegaEntry') val = pos.entryVega !== undefined ? pos.entryVega.toFixed(2) : '';
+        else if (id === 'ivEntry') val = pos.entryIV !== undefined ? pos.entryIV.toFixed(2) + '%' : '';
+        else if (id === 'gammaEntry') val = pos.entryGamma !== undefined ? pos.entryGamma.toFixed(4) : '';
+        const w = measureText(val, minW);
+        if (w > maxW) maxW = w;
+      });
+      return group ? { id, title, width: maxW, group } : { id, title, width: maxW };
+    };
+    return [
+      pw('instrument', 'Inst', 55),
+      pw('strike', 'Strike', 62),
+      pw('lotSize', 'Lot', 38),
+      pw('optionType', 'Type', 38),
+      pw('transactionType', 'B/S', 38),
+      pw('entryPrice', 'Entry ₹', 70),
+      pw('currentLTP', 'LTP ₹', 65),
+      pw('pnl', 'MTM', 70),
+      pw('deltaEntry',   'Δ Entry',   62, 'Delta'),
+      pw('deltaCurrent', 'Δ Current', 68, 'Delta'),
+      pw('deltaDiff',    'Δ Chg',     60, 'Delta'),
+      pw('thetaEntry',   'Θ Entry',   62, 'Theta'),
+      pw('thetaCurrent', 'Θ Current', 68, 'Theta'),
+      pw('thetaDiff',    'Θ Chg',     60, 'Theta'),
+      pw('vegaEntry',    'V Entry',   62, 'Vega'),
+      pw('vegaCurrent',  'V Current', 68, 'Vega'),
+      pw('vegaDiff',     'V Chg',     60, 'Vega'),
+      pw('ivEntry',      'IV Entry',  62, 'IV'),
+      pw('ivCurrent',    'IV Current',68, 'IV'),
+      pw('ivDiff',       'IV Chg',    60, 'IV'),
+      pw('gammaEntry',   'Γ Entry',   66, 'Gamma'),
+      pw('gammaCurrent', 'Γ Current', 72, 'Gamma'),
+      pw('gammaDiff',    'Γ Chg',     62, 'Gamma'),
+    ];
+  }, [positions, measureText]);
 
   // Helper: resolve LTP for a single position from marketData
   const resolveLTP = useCallback((position: Position): number => {
@@ -1669,7 +1760,7 @@ export default function MTMAnalyzer({
         </div>
 
         {/* Data Grid - Grouped by Instrument */}
-        <div style={{ flex: 1, position: 'relative', overflowY: 'auto', padding: '0.5rem' }}>
+        <div ref={scrollContainerRef} style={{ flex: 1, position: 'relative', overflowY: 'auto', padding: '0.5rem', scrollbarGutter: 'stable', willChange: 'scroll-position' }}>
 
           {/* TP / SL Triggered Banner */}
           {tpslTriggered && (
@@ -2304,7 +2395,7 @@ export default function MTMAnalyzer({
           }}>
             <MTMChart
               ref={mtmChartRef}
-              key={activeStrategy}
+              strategyId={activeStrategy}
               positions={positions}
               theme={theme}
               strategyName={strategyNames[activeStrategy]}

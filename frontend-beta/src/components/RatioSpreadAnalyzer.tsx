@@ -174,7 +174,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
   // MTM Analyzer state
   const [showMTMAnalyzer, setShowMTMAnalyzer] = useState(false);
   const [showMTMChart, setShowMTMChart] = useState(false); // Track if MTMChart should be shown
-  const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]); // Store positions from MTMAnalyzer
+  const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]); // active tab positions
+  const [allMtmPositions, setAllMtmPositions] = useState<MTMPosition[]>([]); // all tabs, for WS subscription
   // Pending external positions for MTMAnalyzer — includes strategyIndex
   const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
   const [mtmStrategyCount, setMtmStrategyCount] = useState<number>(INITIAL_STRATEGY_COUNT);
@@ -441,8 +442,13 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
       }
     });
 
+    // Add all MTM analyzer position keys across all strategy tabs
+    allMtmPositions.forEach(pos => {
+      if (pos.instrumentKey) keysSet.add(pos.instrumentKey);
+    });
+
     return Array.from(keysSet);
-  }, [instrumentKeys, selectedInstruments]);
+  }, [instrumentKeys, selectedInstruments, allMtmPositions]);
 
   // WebSocket connection
   const { isConnected } = useOptionChainWebSocket({
@@ -3124,6 +3130,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
                 embedded={true}
                 onOpenChart={() => setShowMTMChart(true)}
                 onPositionsChange={setMtmPositions}
+                onAllPositionsChange={setAllMtmPositions}
                 onOrderProcessed={() => setMtmOrderData(null)}
                 externalPositions={pendingExternal}
                 onExternalPositionsConsumed={() => setPendingExternal(null)}
@@ -3174,6 +3181,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
                           embedded={true}
                           onOpenChart={() => setShowMTMChart(true)}
                           onPositionsChange={setMtmPositions}
+                          onAllPositionsChange={setAllMtmPositions}
                           onOrderProcessed={() => setMtmOrderData(null)}
                           externalPositions={pendingExternal}
                           onExternalPositionsConsumed={() => setPendingExternal(null)}
@@ -3243,7 +3251,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
                             >
                               ✕ Close Chart
                             </button>
-                            <MTMChart key={mtmActiveStrategy} positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvents[mtmActiveStrategy] ?? undefined} />
+                            <MTMChart strategyId={mtmActiveStrategy} positions={mtmPositions} theme={theme} embedded={true} strategyName={mtmStrategyName} exitEvent={mtmExitEvents[mtmActiveStrategy] ?? undefined} />
                           </div>
                         </Panel>
                       </>

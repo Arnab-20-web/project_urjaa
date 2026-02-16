@@ -29,6 +29,7 @@ interface MTMChartProps {
   theme?: 'light' | 'dark';
   strategyName?: string;
   exitEvent?: ExitEvent;
+  strategyId?: number; // When this changes, reload chart data without unmounting the component
 }
 
 export interface MTMChartRef {
@@ -191,7 +192,7 @@ const INSTRUMENT_SPOT_KEY_MAP: Record<string, string> = {
 // Colors for spot index lines (one per instrument name)
 const SPOT_COLORS = ['#facc15', '#fb923c', '#a3e635', '#f0abfc', '#67e8f9'];
 
-const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>(function MTMChart({ positions, theme = 'dark', embedded = false, strategyName, exitEvent }, ref) {
+const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>(function MTMChart({ positions, theme = 'dark', embedded = false, strategyName, exitEvent, strategyId }, ref) {
   const chartRef = useRef<ChartModalRef>(null);
 
   useImperativeHandle(ref, () => ({
@@ -506,21 +507,35 @@ const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>
   // Track if chart was manually opened at least once
   const [chartOpened, setChartOpened] = useState(false);
 
-  // In embedded mode, auto-load chart when positions are first added.
-  // If the chart is already open, new positions are handled by the entry-marker effect below
-  // (addEntryMarkers) — no full reload needed, which avoids a slow network round-trip.
   const prevPositionCountRef = useRef(0);
+  // Ref-based flag so strategyId reset is synchronous — avoids async state timing issues
+  const chartOpenedRef = useRef(false);
+
+  // When strategyId changes (tab switch), synchronously reset chart state so the
+  // auto-load effect fires fresh for the new strategy without unmounting.
+  const prevStrategyIdRef = useRef(strategyId);
+  if (strategyId !== undefined && prevStrategyIdRef.current !== strategyId) {
+    prevStrategyIdRef.current = strategyId;
+    chartOpenedRef.current = false;
+    markedPositionIdsRef.current = new Set();
+    prevPositionCountRef.current = 0;
+    if (chartOpened) setChartOpened(false); // keep state in sync for other effects
+  }
+
+  // In embedded mode, auto-load chart when positions change or strategy tab switches.
+  // chartOpened (ref) guards against reloading on every live tick — only reload when
+  // the chart hasn't been opened yet for the current strategy.
   useEffect(() => {
     if (!embedded) return;
     if (positions.length === 0) return;
-    // Only do a full reload on first open (chartOpened === false)
-    if (chartOpened) {
+    if (chartOpenedRef.current) {
       prevPositionCountRef.current = positions.length;
       return;
     }
     prevPositionCountRef.current = positions.length;
+    chartOpenedRef.current = true;
     fetchAllPositionsChart();
-  }, [positions.length, embedded]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [positions.length, embedded, strategyId]); // strategyId triggers reload on tab switch
 
   // Auto-refresh chart when mode changes (only if chart was manually opened before)
   useEffect(() => {
