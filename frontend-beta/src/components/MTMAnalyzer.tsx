@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-data-grid';
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
-import MTMChart, { MTMChartRef } from './MTMChart';
+import AnalyzerPnL from './AnalyzerPnL';
 
 
 export const INITIAL_STRATEGY_COUNT = 5;
@@ -57,6 +57,7 @@ interface MTMAnalyzerProps {
   onOpenChart?: () => void; // Callback to open chart in parent
   onPositionsChange?: (positions: Position[]) => void; // Callback to sync active tab positions to parent
   onAllPositionsChange?: (positions: Position[]) => void; // Callback to sync ALL tabs' positions (for WS subscription)
+  onAllStrategiesChange?: (strategies: { name: string; positions: Position[] }[]) => void; // Per-strategy grouped data for chart
   onOrderProcessed?: () => void; // Callback when orderData has been processed
   // strategyIndex: -1 = active tab, 0+ = specific strategy slot (auto-creates new tab if needed)
   externalPositions?: { positions: Position[]; strategyIndex: number } | null;
@@ -77,6 +78,7 @@ export default function MTMAnalyzer({
   onOpenChart,
   onPositionsChange,
   onAllPositionsChange,
+  onAllStrategiesChange,
   onOrderProcessed,
   externalPositions,
   onExternalPositionsConsumed,
@@ -327,11 +329,16 @@ export default function MTMAnalyzer({
       onPositionsChange(positions);
     }
     onAllPositionsChange?.(strategyPositions.flat());
+    onAllStrategiesChange?.(
+      strategyPositions
+        .map((pos, i) => ({ name: strategyNames[i] ?? `Strategy ${i + 1}`, positions: pos }))
+        .filter(s => s.positions.length > 0)
+    );
     if (onStrategyNameChange) {
       onStrategyNameChange(strategyNames[activeStrategy] ?? '');
     }
     onActiveStrategyChange?.(activeStrategy);
-  }, [strategyPositions, strategyNames, tabTP, tabSL, tabTpslTriggered, tabTpslTriggeredAt, activeStrategy, onPositionsChange, onAllPositionsChange, onStrategyNameChange, onActiveStrategyChange]);
+  }, [strategyPositions, strategyNames, tabTP, tabSL, tabTpslTriggered, tabTpslTriggeredAt, activeStrategy, onPositionsChange, onAllPositionsChange, onAllStrategiesChange, onStrategyNameChange, onActiveStrategyChange]);
 
   // Show order dialog when orderData prop changes
   useEffect(() => {
@@ -857,9 +864,6 @@ export default function MTMAnalyzer({
     return positions.reduce((sum, pos) => sum + pos.pnl, 0);
   }, [positions]);
 
-  // Ref to MTMChart for screenshot — populated via onMountRef callback
-  const mtmChartRef = useRef<MTMChartRef | null>(null);
-
   // Download: P&L CSV + chart PNG in a named folder (via sequential <a> clicks)
   const handleDownload = useCallback(() => {
     const strategyName = strategyNames[activeStrategy] || `Strategy_${activeStrategy + 1}`;
@@ -931,14 +935,6 @@ export default function MTMAnalyzer({
     csvLink.click();
     setTimeout(() => URL.revokeObjectURL(csvUrl), 10000);
 
-    // --- Chart PNG ---
-    const dataUrl = mtmChartRef.current?.takeScreenshot();
-    if (dataUrl) {
-      const imgLink = document.createElement('a');
-      imgLink.href = dataUrl;
-      imgLink.download = `${safeName}/${safeName}_chart_${timestamp}.png`;
-      imgLink.click();
-    }
   }, [positions, strategyNames, activeStrategy, totalPnL, marketData]);
 
   // Dragging handlers
@@ -2386,22 +2382,22 @@ export default function MTMAnalyzer({
           )}
         </div>
 
-        {/* MTM Chart - Position chart buttons */}
-        {positions.length > 0 && (
+        {/* MTM Chart — only shown in standalone (non-embedded) mode; embedded mode uses the right-panel AnalyzerPnL */}
+        {!embedded && positions.length > 0 && (
           <div style={{
             borderTop: `1px solid ${cardBorder}`,
             background: cardBg,
             borderRadius: '0 0 12px 12px',
+            height: '420px',
           }}>
-            <MTMChart
-              ref={mtmChartRef}
+            <AnalyzerPnL
               strategyId={activeStrategy}
               positions={positions}
               theme={theme}
               strategyName={strategyNames[activeStrategy]}
               exitEvent={tpslTriggered && activeTpslTriggeredAt
                 ? { timestamp: activeTpslTriggeredAt, kind: tpslTriggered === 'TP' ? 'target' : 'sl', ...(tpslTriggered === 'SL' && activeSL > 0 ? { slAmount: activeSL } : {}) }
-                : undefined}
+                : null}
             />
           </div>
         )}

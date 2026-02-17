@@ -280,16 +280,22 @@ function LWChart({
 
   // ── Push OI data ──────────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!callSerRef.current || !putSerRef.current) return;
+    if (!callSerRef.current || !putSerRef.current || !chartRef.current) return;
     const toD = (arr: LineData[]) => arr.map(d => ({ time: d.time as Time, value: d.value as number }));
+    const ts = chartRef.current.timeScale();
+    const prevRange = ts.getVisibleRange();
     if (callData.length > 0) callSerRef.current.setData(toD(callData));
     if (putData.length > 0)  putSerRef.current.setData(toD(putData));
+    if (prevRange) try { ts.setVisibleRange(prevRange); } catch { /* ignore */ }
   }, [callData, putData]);
 
   // ── Push Spread data ──────────────────────────────────────────────────────────
   useEffect(() => {
-    if (!spreadSerRef.current || spreadData.length === 0) return;
+    if (!spreadSerRef.current || !chartRef.current || spreadData.length === 0) return;
+    const ts = chartRef.current.timeScale();
+    const prevRange = ts.getVisibleRange();
     spreadSerRef.current.setData(spreadData.map(d => ({ time: d.time as Time, value: d.value as number })));
+    if (prevRange) try { ts.setVisibleRange(prevRange); } catch { /* ignore */ }
   }, [spreadData]);
 
   // ── Push Vol dotted lines (strike mode only) ──────────────────────────────────
@@ -864,7 +870,6 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
     const activeSpreadData  = selectedStrike !== null ? precomputedStrikeSpread : spreadData;
     const activeOiTitle     = selectedStrike !== null ? `${paneTitle} — ${selectedStrike}` : paneTitle;
     const activeSpreadTitle = selectedStrike !== null ? `${selectedStrike} Spread (P−C)` : spreadTitle;
-    const activeChartKey    = chartKey; // stable key — no remount on strike change
 
     return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column', border: `1px solid ${border}`, borderRadius: '8px' }}>
@@ -889,7 +894,7 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
       {/* ── Chart (OI + Spread + Volume all in one LWChart) ── */}
       <div style={{ flex: 1, minHeight: 0 }}>
         <LWChart
-          key={activeChartKey}
+          key={`col-${col}`}
           oiTitle={activeOiTitle}
           spreadTitle={activeSpreadTitle}
           callData={activeOiCallData}
@@ -904,8 +909,8 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
           volumeBars={selectedStrike === null ? volumeBars : []}
           showVolume={selectedStrike !== null}
           isDark={isDark}
-          onRangeChange={makeColRangeHandler(col, activeChartKey)}
-          syncRange={syncSource.current !== activeChartKey ? syncRange : null}
+          onRangeChange={makeColRangeHandler(col, chartKey)}
+          syncRange={syncSource.current !== chartKey ? syncRange : null}
         />
       </div>
     </div>

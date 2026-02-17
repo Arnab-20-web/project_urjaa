@@ -71,6 +71,11 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
   const callVolumeSeriesRef = useRef<any>(null);
   const putVolumeSeriesRef = useRef<any>(null);
   const chartWorkerRef = useRef<Worker | null>(null);
+  // Queue for updateDynamicSeries calls that arrive before chart is initialized
+  const pendingDynamicSeriesRef = useRef<{ seriesData: DynamicSeriesData[]; strike?: number; exp?: string; positions?: PositionMetadata[] } | null>(null);
+  const flushPendingRef = useRef<{ seriesData: DynamicSeriesData[]; strike?: number; exp?: string; positions?: PositionMetadata[] } | null>(null);
+  const applyDynamicSeriesRef = useRef<((seriesData: DynamicSeriesData[], strike?: number, exp?: string, positions?: PositionMetadata[]) => void) | null>(null);
+  const [flushTick, setFlushTick] = useState(0);
   const [isVisible, setIsVisible] = useState(false);
   const [strikePrice, setStrikePrice] = useState<number | null>(null);
   const [expiry, setExpiry] = useState<string>('');
@@ -414,7 +419,11 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       console.log('✅ Prepended', callData.length, 'historical candles with deduplication');
     },
     updateDynamicSeries: (seriesData: DynamicSeriesData[], strike?: number, exp?: string, positions?: PositionMetadata[]) => {
-      if (!chartRef.current) return;
+      if (!chartRef.current) {
+        // Chart not yet initialized — queue this call to be replayed after init
+        pendingDynamicSeriesRef.current = { seriesData, strike, exp, positions };
+        return;
+      }
 
       // Store positions metadata for tooltip
       if (positions) {
@@ -738,6 +747,14 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
     },
   }));
 
+  // Keep applyDynamicSeriesRef pointing at the exposed imperative handle method
+  // so the post-init flush can call it without circular ref issues.
+  useEffect(() => {
+    applyDynamicSeriesRef.current = (seriesData, strike, exp, positions) => {
+      (ref as { current: ChartModalRef | null })?.current?.updateDynamicSeries(seriesData, strike, exp, positions);
+    };
+  });
+
   // Initialize chart ONCE when modal mounts (not on visibility change)
   useEffect(() => {
     // Wait for container to be ready
@@ -962,6 +979,14 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       putVolumeSeriesRef.current = putVolumeLineSeries;
 
       console.log('Chart initialized successfully');
+
+      // Flush any pending updateDynamicSeries call that arrived before chart was ready
+      if (pendingDynamicSeriesRef.current) {
+        const pending = pendingDynamicSeriesRef.current;
+        pendingDynamicSeriesRef.current = null;
+        flushPendingRef.current = pending;
+        setFlushTick(t => t + 1); // trigger a re-render to pick up pending via useEffect
+      }
     }, 100);
 
     return () => {
@@ -972,6 +997,14 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       }
     };
   }, []);
+
+  // Flush pending updateDynamicSeries that was queued before chart initialized
+  useEffect(() => {
+    if (!flushTick || !flushPendingRef.current || !chartRef.current) return;
+    const { seriesData, strike, exp, positions } = flushPendingRef.current;
+    flushPendingRef.current = null;
+    applyDynamicSeriesRef.current?.(seriesData, strike, exp, positions);
+  }, [flushTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Custom tooltip for showing position-aware P&L
   useEffect(() => {
@@ -1172,6 +1205,8 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
     const handleVisibleLogicalRangeChange = (newVisibleLogicalRange: any) => {
       if (isLoading || !newVisibleLogicalRange) return;
+      // Don't trigger infinite scroll until chart has data — prevents firing on empty chart at mount
+      if (dynamicSeriesRefs.current.size === 0 && hiddenLTPSeriesRefs.current.size === 0 && spotSeriesRefs.current.size === 0) return;
 
       // Check whichever series has data (call, put, hidden LTP, spot, or dynamic) for bar info
       let barsInfo = callSeriesRef.current?.barsInLogicalRange(newVisibleLogicalRange)
@@ -1389,7 +1424,10 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       liveLTPs.forEach((ltp, key) => prevLTPsRef.set(key, ltp));
 
       const now = Math.floor(Date.now() / 1000);
-      const minuteTimestamp = Math.floor(now / 60) * 60;
+      // IST = UTC+5:30 = UTC+19800 seconds. Align to the IST minute boundary
+      // so live ticks land on the same minute bucket as the API candles.
+      const IST_OFFSET = 19800; // 5h30m in seconds
+      const minuteTimestamp = Math.floor((now + IST_OFFSET) / 60) * 60 - IST_OFFSET;
 
       // Initialize lastMinuteRef on first tick
       if (lastMinuteRef.current === 0) {

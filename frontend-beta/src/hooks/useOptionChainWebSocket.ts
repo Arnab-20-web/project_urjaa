@@ -153,9 +153,6 @@ const getUrl = async (token: string) => {
   return res.data.authorizedRedirectUri;
 };
 
-// Note: Pre-authorization removed - we now fetch fresh URL on every connection
-// This ensures we always have a valid WebSocket URL (Upstox URLs expire quickly)
-
 const blobToArrayBuffer = async (blob: Blob) => {
   if ('arrayBuffer' in blob) return await blob.arrayBuffer();
   return new Promise((resolve, reject) => {
@@ -177,6 +174,224 @@ const decodeProtobuf = (buffer: Buffer) => {
   return FeedResponse.decode(buffer);
 };
 
+// ---------------------------------------------------------------------------
+// Module-level singleton — one WebSocket connection shared across all hook
+// instances. Navigation between pages no longer tears down the connection.
+// ---------------------------------------------------------------------------
+let singleton: {
+  ws: WebSocket | null;
+  token: string;
+  retryCount: number;
+  reconnectTimer: ReturnType<typeof setTimeout> | null;
+  isConnecting: boolean;
+} = {
+  ws: null,
+  token: '',
+  retryCount: 0,
+  reconnectTimer: null,
+  isConnecting: false,
+};
+
+const MAX_RETRIES = 5;
+const BASE_DELAY = 2000;
+
+// Queue of subscribe messages to flush once the WS opens
+let pendingSubscriptions: string[][] = [];
+
+function flushPending(ws: WebSocket) {
+  if (pendingSubscriptions.length === 0) return;
+  const allKeys = Array.from(new Set(pendingSubscriptions.flat()));
+  pendingSubscriptions = [];
+  if (allKeys.length === 0) return;
+  const msg = {
+    guid: 'optionchain_flush_' + Date.now(),
+    method: 'sub',
+    data: { mode: 'full', instrumentKeys: allKeys },
+  };
+  ws.send(Buffer.from(JSON.stringify(msg)));
+  console.log(`✅ Flushed ${allKeys.length} pending subscriptions after WS opened`);
+}
+
+function sendSubscribe(keys: string[]) {
+  const ws = singleton.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    // Queue for when the connection opens
+    if (keys.length > 0) pendingSubscriptions.push(keys);
+    return;
+  }
+  if (keys.length === 0) return;
+  const msg = {
+    guid: 'optionchain_' + Date.now(),
+    method: 'sub',
+    data: { mode: 'full', instrumentKeys: keys },
+  };
+  ws.send(Buffer.from(JSON.stringify(msg)));
+}
+
+function sendUnsubscribe(keys: string[]) {
+  const ws = singleton.ws;
+  if (!ws || ws.readyState !== WebSocket.OPEN || keys.length === 0) return;
+  const msg = {
+    guid: 'optionchain_unsub_' + Date.now(),
+    method: 'unsub',
+    data: { mode: 'full', instrumentKeys: keys },
+  };
+  ws.send(Buffer.from(JSON.stringify(msg)));
+}
+
+function connectSingleton(
+  token: string,
+  updateMarketData: (key: string, data: any) => void,
+  setConnected: (v: boolean) => void,
+  setWebSocket: (ws: WebSocket | null) => void,
+) {
+  if (singleton.isConnecting) {
+    console.log('WS singleton already connecting, skipping');
+    return;
+  }
+  if (singleton.ws && (singleton.ws.readyState === WebSocket.OPEN || singleton.ws.readyState === WebSocket.CONNECTING)) {
+    console.log('WS singleton already alive, skipping connect');
+    return;
+  }
+  if (singleton.retryCount >= MAX_RETRIES) {
+    console.error('Max WS reconnection attempts reached. Refresh the page.');
+    return;
+  }
+
+  singleton.isConnecting = true;
+
+  (async () => {
+    try {
+      await initProtobuf();
+      console.log('Fetching fresh WebSocket authorization URL...');
+      const wsUrl = await getUrl(token);
+      if (!wsUrl) throw new Error('No WS URL returned');
+
+      singleton.isConnecting = false;
+      const ws = new WebSocket(wsUrl);
+      singleton.ws = ws;
+      setWebSocket(ws);
+
+      ws.onopen = () => {
+        console.log('WS singleton connected');
+        singleton.retryCount = 0;
+        setConnected(true);
+        flushPending(ws);
+      };
+
+      ws.onclose = () => {
+        console.log('WS singleton disconnected');
+        singleton.ws = null;
+        setWebSocket(null);
+        setConnected(false);
+
+        if (singleton.retryCount < MAX_RETRIES) {
+          singleton.retryCount += 1;
+          const delay = Math.min(BASE_DELAY * Math.pow(2, singleton.retryCount - 1), 30000);
+          console.log(`WS reconnect attempt ${singleton.retryCount}/${MAX_RETRIES} in ${delay}ms`);
+          singleton.reconnectTimer = setTimeout(() => {
+            connectSingleton(token, updateMarketData, setConnected, setWebSocket);
+          }, delay);
+        } else {
+          console.error('Max WS reconnection attempts reached. Refresh the page.');
+        }
+      };
+
+      ws.onerror = () => {
+        // onclose will handle reconnect
+      };
+
+      ws.onmessage = async (event) => {
+        try {
+          const arrayBuffer = await blobToArrayBuffer(event.data);
+          const buffer = Buffer.from(arrayBuffer as ArrayBuffer);
+          const response = decodeProtobuf(buffer);
+          if (!response || !response.feeds) return;
+
+          Object.keys(response.feeds).forEach((instrumentKey) => {
+            const feed = response.feeds[instrumentKey];
+
+            if (feed.fullFeed && feed.fullFeed.marketFF) {
+              const marketFF = feed.fullFeed.marketFF;
+              const ltpc = marketFF.ltpc || {};
+              const optionGreeks = marketFF.optionGreeks || {};
+              const marketLevel = marketFF.marketLevel || {};
+              const marketOHLC = marketFF.marketOHLC || {};
+              updateMarketData(instrumentKey, {
+                ltp: ltpc.ltp || 0,
+                ltt: ltpc.ltt?.toString() || '',
+                ltq: ltpc.ltq?.toString() || '',
+                cp: ltpc.cp || 0,
+                delta: optionGreeks.delta || 0,
+                gamma: optionGreeks.gamma || 0,
+                theta: optionGreeks.theta || 0,
+                vega: optionGreeks.vega || 0,
+                rho: optionGreeks.rho || 0,
+                iv: (marketFF.iv || 0) * 100,
+                oi: marketFF.oi || 0,
+                atp: marketFF.atp || 0,
+                vtt: marketFF.vtt?.toString() || '',
+                bidAskQuote: (marketLevel.bidAskQuote || []).map((q: any) => ({
+                  bidQ: q.bidQ?.toString() || '',
+                  bidP: q.bidP || 0,
+                  askQ: q.askQ?.toString() || '',
+                  askP: q.askP || 0,
+                })),
+                ohlc: (marketOHLC.ohlc || []).map((c: any) => ({
+                  interval: c.interval || '',
+                  open: c.open || 0,
+                  high: c.high || 0,
+                  low: c.low || 0,
+                  close: c.close || 0,
+                  vol: c.vol?.toString() || '',
+                  ts: c.ts?.toString() || '',
+                })),
+              });
+            } else if (feed.fullFeed && feed.fullFeed.indexFF) {
+              const indexFF = feed.fullFeed.indexFF;
+              const ltpc = indexFF.ltpc || {};
+              const marketOHLC = indexFF.marketOHLC || {};
+              updateMarketData(instrumentKey, {
+                ltp: ltpc.ltp || 0,
+                ltt: ltpc.ltt?.toString() || '',
+                ltq: ltpc.ltq?.toString() || '',
+                cp: ltpc.cp || 0,
+                delta: 0, gamma: 0, theta: 0, vega: 0, rho: 0,
+                iv: 0, oi: 0, atp: 0, vtt: '',
+                bidAskQuote: [],
+                ohlc: (marketOHLC.ohlc || []).map((c: any) => ({
+                  interval: c.interval || '',
+                  open: c.open || 0,
+                  high: c.high || 0,
+                  low: c.low || 0,
+                  close: c.close || 0,
+                  vol: c.vol?.toString() || '',
+                  ts: c.ts?.toString() || '',
+                })),
+              });
+            }
+          });
+        } catch (error) {
+          console.error('Error processing WebSocket message:', error);
+        }
+      };
+    } catch (error) {
+      singleton.isConnecting = false;
+      console.error('Error connecting WS singleton:', error);
+      setConnected(false);
+      if (singleton.retryCount < MAX_RETRIES) {
+        singleton.retryCount += 1;
+        const delay = Math.min(BASE_DELAY * Math.pow(2, singleton.retryCount - 1), 30000);
+        singleton.reconnectTimer = setTimeout(() => {
+          connectSingleton(token, updateMarketData, setConnected, setWebSocket);
+        }, delay);
+      }
+    }
+  })();
+}
+
+// ---------------------------------------------------------------------------
+
 interface UseOptionChainWebSocketProps {
   token: string;
   instrumentKeys: string[];
@@ -184,361 +399,69 @@ interface UseOptionChainWebSocketProps {
 }
 
 export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseOptionChainWebSocketProps) => {
-  const wsRef = useRef<WebSocket | null>(null);
-  const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const instrumentKeysRef = useRef<string[]>(instrumentKeys);
-  const retryCountRef = useRef<number>(0);
-  const maxRetries = 5;
-  const baseRetryDelay = 2000; // 2 seconds
-  const isManualDisconnectRef = useRef<boolean>(false);
-  const isConnectingRef = useRef<boolean>(false); // guard against in-flight auth fetch
   const { setConnected, setWebSocket, updateMarketData } = useMarketDataStore();
 
   // Redux integration for subscription management
   const componentId = useId();
   const dispatch = useAppDispatch();
 
-  // Connect WebSocket once when component mounts
+  // Ensure singleton connection is alive when enabled
   useEffect(() => {
-    if (!enabled || !token) {
-      return;
-    }
+    if (!enabled || !token) return;
+    connectSingleton(token, updateMarketData, setConnected, setWebSocket);
+  }, [token, enabled, updateMarketData, setConnected, setWebSocket]);
 
-    const connectWebSocket = async () => {
-      // Don't start a new connection if one is already in-flight
-      if (isConnectingRef.current) {
-        console.log('WebSocket auth already in-flight, skipping duplicate connect');
-        return;
-      }
-
-      try {
-        isConnectingRef.current = true;
-        await initProtobuf();
-
-        // Check if we've exceeded max retries
-        if (retryCountRef.current >= maxRetries) {
-          console.error(`Max reconnection attempts (${maxRetries}) reached. Please refresh the page.`);
-          isConnectingRef.current = false;
-          return;
-        }
-
-        // If already manually disconnected (unmounted) before auth resolved, abort
-        if (isManualDisconnectRef.current) {
-          console.log('Component unmounted before auth resolved, aborting WebSocket connect');
-          isConnectingRef.current = false;
-          return;
-        }
-
-        // Always fetch fresh WebSocket authorization URL (no caching)
-        console.log('Fetching fresh WebSocket authorization URL...');
-        const wsUrl = await getUrl(token);
-
-        // Check again after the async auth fetch — component may have unmounted
-        if (isManualDisconnectRef.current) {
-          console.log('Component unmounted during auth fetch, discarding WebSocket URL');
-          isConnectingRef.current = false;
-          return;
-        }
-
-        if (!wsUrl) {
-          throw new Error('Failed to get WebSocket URL');
-        }
-
-        isConnectingRef.current = false;
-        const ws = new WebSocket(wsUrl);
-        wsRef.current = ws;
-        setWebSocket(ws);
-
-        ws.onopen = () => {
-          setConnected(true);
-          retryCountRef.current = 0; // Reset retry count on successful connection
-          console.log('OptionChain WebSocket connected');
-
-          // Subscribe to initial instrument keys if available
-          if (instrumentKeysRef.current.length > 0) {
-            // Check Redux store for new keys (deduplication)
-            const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-            const keysToSubscribe = instrumentKeysRef.current.filter(
-              (key) => !currentSubscribedKeys[key]
-            );
-
-            if (keysToSubscribe.length > 0) {
-              const subscribeMessage = {
-                guid: 'optionchain_' + Date.now(),
-                method: 'sub',
-                data: {
-                  mode: 'full',
-                  instrumentKeys: keysToSubscribe,
-                },
-              };
-
-              ws.send(Buffer.from(JSON.stringify(subscribeMessage)));
-              console.log(`✅ Subscribed to ${keysToSubscribe.length} NEW instruments (from ${instrumentKeysRef.current.length} requested)`);
-              console.log(`📊 Already subscribed: ${instrumentKeysRef.current.length - keysToSubscribe.length} instruments`);
-            } else {
-              console.log(`ℹ️ All ${instrumentKeysRef.current.length} instruments already subscribed, skipping duplicate subscription`);
-            }
-
-            // Update Redux store with subscriptions (always register this component)
-            dispatch(subscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
-          }
-        };
-
-        ws.onclose = () => {
-          setConnected(false);
-          console.log('OptionChain WebSocket disconnected');
-
-          // Don't reconnect if it was a manual disconnect or disabled
-          if (!enabled || isManualDisconnectRef.current) {
-            isManualDisconnectRef.current = false;
-            return;
-          }
-
-          // Check if we should retry
-          if (retryCountRef.current < maxRetries) {
-            retryCountRef.current += 1;
-
-            // Calculate exponential backoff delay
-            const delay = Math.min(baseRetryDelay * Math.pow(2, retryCountRef.current - 1), 30000);
-
-            console.log(`Attempting to reconnect WebSocket... (Attempt ${retryCountRef.current}/${maxRetries} in ${delay}ms)`);
-
-            reconnectTimeoutRef.current = setTimeout(() => {
-              connectWebSocket();
-            }, delay);
-          } else {
-            console.error(`Max reconnection attempts (${maxRetries}) reached. Please refresh the page.`);
-          }
-        };
-
-        ws.onmessage = async (event) => {
-          try {
-            const arrayBuffer = await blobToArrayBuffer(event.data);
-            const buffer = Buffer.from(arrayBuffer as ArrayBuffer);
-            const response = decodeProtobuf(buffer);
-
-            if (!response || !response.feeds) return;
-
-            // Parse the feeds
-            const feeds = response.feeds;
-
-            // Iterate through each instrument key in the feed
-            Object.keys(feeds).forEach((instrumentKey) => {
-              const feed = feeds[instrumentKey];
-
-              // Check if it's a full feed with market data (for options)
-              if (feed.fullFeed && feed.fullFeed.marketFF) {
-                const marketFF = feed.fullFeed.marketFF;
-
-                // Extract data
-                const ltpc = marketFF.ltpc || {};
-                const optionGreeks = marketFF.optionGreeks || {};
-                const marketLevel = marketFF.marketLevel || {};
-                const marketOHLC = marketFF.marketOHLC || {};
-
-                const instrumentData = {
-                  ltp: ltpc.ltp || 0,
-                  ltt: ltpc.ltt?.toString() || '',
-                  ltq: ltpc.ltq?.toString() || '',
-                  cp: ltpc.cp || 0,
-                  delta: optionGreeks.delta || 0,
-                  gamma: optionGreeks.gamma || 0,
-                  theta: optionGreeks.theta || 0,
-                  vega: optionGreeks.vega || 0,
-                  rho: optionGreeks.rho || 0,
-                  iv: (marketFF.iv || 0) * 100,
-                  oi: marketFF.oi || 0,
-                  atp: marketFF.atp || 0,
-                  vtt: marketFF.vtt?.toString() || '',
-                  bidAskQuote: (marketLevel.bidAskQuote || []).map((quote: any) => ({
-                    bidQ: quote.bidQ?.toString() || '',
-                    bidP: quote.bidP || 0,
-                    askQ: quote.askQ?.toString() || '',
-                    askP: quote.askP || 0,
-                  })),
-                  ohlc: (marketOHLC.ohlc || []).map((candle: any) => ({
-                    interval: candle.interval || '',
-                    open: candle.open || 0,
-                    high: candle.high || 0,
-                    low: candle.low || 0,
-                    close: candle.close || 0,
-                    vol: candle.vol?.toString() || '',
-                    ts: candle.ts?.toString() || '',
-                  })),
-                };
-
-                // Update store
-                updateMarketData(instrumentKey, instrumentData);
-              }
-              // Check if it's an index full feed (for Nifty, Bank Nifty, etc.)
-              else if (feed.fullFeed && feed.fullFeed.indexFF) {
-                const indexFF = feed.fullFeed.indexFF;
-
-                // Extract index data
-                const ltpc = indexFF.ltpc || {};
-                const marketOHLC = indexFF.marketOHLC || {};
-
-                const indexData = {
-                  ltp: ltpc.ltp || 0,
-                  ltt: ltpc.ltt?.toString() || '',
-                  ltq: ltpc.ltq?.toString() || '',
-                  cp: ltpc.cp || 0,
-                  delta: 0,
-                  gamma: 0,
-                  theta: 0,
-                  vega: 0,
-                  rho: 0,
-                  iv: 0,
-                  oi: 0,
-                  atp: 0,
-                  vtt: '',
-                  bidAskQuote: [],
-                  ohlc: (marketOHLC.ohlc || []).map((candle: any) => ({
-                    interval: candle.interval || '',
-                    open: candle.open || 0,
-                    high: candle.high || 0,
-                    low: candle.low || 0,
-                    close: candle.close || 0,
-                    vol: candle.vol?.toString() || '',
-                    ts: candle.ts?.toString() || '',
-                  })),
-                };
-
-                // Update store with index data
-                updateMarketData(instrumentKey, indexData);
-              }
-            });
-          } catch (error) {
-            console.error('Error processing WebSocket message:', error);
-          }
-        };
-
-        ws.onerror = (error) => {
-          console.error('OptionChain WebSocket error:', error);
-          // Don't set connected to false here - let onclose handle connection state
-          // Error events can fire even when connection is still working
-        };
-      } catch (error) {
-        isConnectingRef.current = false;
-        console.error('Error connecting to WebSocket:', error);
-        setConnected(false);
-
-        // Retry with exponential backoff if under max retries
-        if (enabled && retryCountRef.current < maxRetries) {
-          retryCountRef.current += 1;
-          const delay = Math.min(baseRetryDelay * Math.pow(2, retryCountRef.current - 1), 30000);
-
-          console.log(`Retrying connection... (Attempt ${retryCountRef.current}/${maxRetries} in ${delay}ms)`);
-
-          reconnectTimeoutRef.current = setTimeout(() => {
-            connectWebSocket();
-          }, delay);
-        } else if (retryCountRef.current >= maxRetries) {
-          console.error(`Max reconnection attempts (${maxRetries}) reached. Please refresh the page.`);
-        }
-      }
-    };
-
-    connectWebSocket();
-
-    // Cleanup function
-    return () => {
-      isManualDisconnectRef.current = true;
-      isConnectingRef.current = false; // cancel any in-flight auth
-      retryCountRef.current = 0; // Reset retry count on cleanup
-
-      // Unsubscribe from Redux store
-      if (instrumentKeysRef.current.length > 0) {
-        dispatch(unsubscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
-        console.log(`🔌 Component ${componentId} unsubscribed from ${instrumentKeysRef.current.length} instruments`);
-      }
-
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
-      }
-      if (wsRef.current) {
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-      setWebSocket(null);
-      setConnected(false);
-    };
-  }, [token, enabled, setConnected, setWebSocket, updateMarketData, componentId, dispatch]);
-
-  // Update subscription when instrument keys change (without reconnecting)
+  // Subscribe / unsubscribe when instrument keys change
   useEffect(() => {
-    // If WebSocket is connected and we have new instrument keys, update subscription
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN && instrumentKeys.length > 0) {
-      const previousKeys = instrumentKeysRef.current;
+    const previousKeys = instrumentKeysRef.current;
+    const keysToAdd = instrumentKeys.filter(k => !previousKeys.includes(k));
+    const keysToRemove = previousKeys.filter(k => !instrumentKeys.includes(k));
 
-      // Determine keys to unsubscribe (keys that were in previous but not in new)
-      const keysToRemove = previousKeys.filter((key) => !instrumentKeys.includes(key));
-
-      // Determine keys to add (keys that are in new but not in previous)
-      const keysToAdd = instrumentKeys.filter((key) => !previousKeys.includes(key));
-
-      // Unsubscribe this component from removed keys in Redux
-      if (keysToRemove.length > 0) {
-        dispatch(unsubscribeAction({ componentId, instrumentKeys: keysToRemove }));
-
-        // Check which keys can be actually unsubscribed from WebSocket (refCount = 0 after unsubscribe)
-        const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-        const keysToUnsubFromWs = keysToRemove.filter((key) => {
-          const record = currentSubscribedKeys[key];
-          // Unsubscribe from WS if no other component needs this key
-          return !record || record.refCount === 0;
-        });
-
-        if (keysToUnsubFromWs.length > 0) {
-          const unsubscribeMessage = {
-            guid: 'optionchain_unsub_' + Date.now(),
-            method: 'unsub',
-            data: {
-              mode: 'full',
-              instrumentKeys: keysToUnsubFromWs,
-            },
-          };
-          wsRef.current.send(Buffer.from(JSON.stringify(unsubscribeMessage)));
-          console.log(`📤 Unsubscribed from ${keysToUnsubFromWs.length} instruments (no longer needed)`);
-        }
-      }
-
-      // Subscribe to new keys
-      if (keysToAdd.length > 0) {
-        // Check which keys are truly new (not already subscribed by other components)
-        const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-        const newKeysToSubscribe = keysToAdd.filter((key) => !currentSubscribedKeys[key]);
-
-        // Subscribe to new keys in Redux
-        dispatch(subscribeAction({ componentId, instrumentKeys: keysToAdd }));
-
-        // Subscribe to new keys via WebSocket (only if not already subscribed)
-        if (newKeysToSubscribe.length > 0) {
-          const subscribeMessage = {
-            guid: 'optionchain_' + Date.now(),
-            method: 'sub',
-            data: {
-              mode: 'full',
-              instrumentKeys: newKeysToSubscribe,
-            },
-          };
-
-          wsRef.current.send(Buffer.from(JSON.stringify(subscribeMessage)));
-          console.log(`📥 Subscribed to ${newKeysToSubscribe.length} NEW instruments (${keysToAdd.length - newKeysToSubscribe.length} already subscribed by other components)`);
-        } else {
-          console.log(`ℹ️ All ${keysToAdd.length} new instruments already subscribed by other components`);
-        }
-      }
-
-      if (keysToRemove.length === 0 && keysToAdd.length === 0) {
-        console.log('📋 No subscription changes needed');
+    // Unsubscribe removed keys
+    if (keysToRemove.length > 0) {
+      dispatch(unsubscribeAction({ componentId, instrumentKeys: keysToRemove }));
+      const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
+      const keysToUnsubFromWs = keysToRemove.filter(k => {
+        const record = currentSubscribedKeys[k];
+        return !record || record.refCount === 0;
+      });
+      if (keysToUnsubFromWs.length > 0) {
+        sendUnsubscribe(keysToUnsubFromWs);
+        console.log(`📤 Unsubscribed ${keysToUnsubFromWs.length} instruments`);
       }
     }
 
-    // Update ref after subscription
+    // Subscribe new keys
+    if (keysToAdd.length > 0) {
+      const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
+      const newKeysToSub = keysToAdd.filter(k => !currentSubscribedKeys[k]);
+      dispatch(subscribeAction({ componentId, instrumentKeys: keysToAdd }));
+      if (newKeysToSub.length > 0) {
+        sendSubscribe(newKeysToSub);
+        console.log(`📥 Subscribed ${newKeysToSub.length} instruments`);
+      } else {
+        console.log(`ℹ️ All ${keysToAdd.length} new instruments already subscribed`);
+      }
+    }
+
     instrumentKeysRef.current = instrumentKeys;
   }, [instrumentKeys, componentId, dispatch]);
+
+  // On first mount: subscribe initial keys
+  useEffect(() => {
+    if (!enabled || !token || instrumentKeysRef.current.length === 0) return;
+    const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
+    const keysToSub = instrumentKeysRef.current.filter(k => !currentSubscribedKeys[k]);
+    dispatch(subscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
+    if (keysToSub.length > 0) {
+      sendSubscribe(keysToSub);
+    }
+    return () => {
+      dispatch(unsubscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   return {
     isConnected: useMarketDataStore((state) => state.isConnected),

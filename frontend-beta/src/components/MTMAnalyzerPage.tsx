@@ -1,6 +1,6 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import MTMAnalyzer, { Position as MTMPosition, INITIAL_STRATEGY_COUNT } from './MTMAnalyzer';
-import MTMChart from './MTMChart';
+import AnalyzerPnL from './AnalyzerPnL';
 import { Panel, Group, Separator } from 'react-resizable-panels';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
 
@@ -23,6 +23,7 @@ interface MTMAnalyzerPageProps {
 export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps) {
   const [mtmPositions, setMtmPositions] = useState<MTMPosition[]>([]);
   const [allMtmPositions, setAllMtmPositions] = useState<MTMPosition[]>([]); // all tabs, for WS subscription
+  const [allStrategies, setAllStrategies] = useState<{ name: string; positions: MTMPosition[] }[]>([]);
   const [showChart, setShowChart] = useState(true);
   const [strategyName, setStrategyName] = useState<string>('Strategy 1');
   const [activeStrategy, setActiveStrategy] = useState<number>(0);
@@ -32,20 +33,17 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
   // Pending external positions from RatioSpreadAnalyzer
   const [pendingExternal, setPendingExternal] = useState<{ positions: MTMPosition[]; strategyIndex: number } | null>(null);
 
-  // Upstox token from sessionStorage
-  const [upstoxToken, setUpstoxToken] = useState<string>('');
+  // Upstox token from sessionStorage — read synchronously to avoid enabled flip
+  const [upstoxToken, setUpstoxToken] = useState<string>(
+    () => sessionStorage.getItem(SESSION_TOKEN_KEY) ?? ''
+  );
   const [showTokenModal, setShowTokenModal] = useState(false);
   const [tokenInput, setTokenInput] = useState('');
 
-  // Token init
+  // Token init — show modal if no token saved
   useEffect(() => {
-    const saved = sessionStorage.getItem(SESSION_TOKEN_KEY);
-    if (saved) {
-      setUpstoxToken(saved);
-    } else {
-      setShowTokenModal(true);
-    }
-  }, []);
+    if (!upstoxToken) setShowTokenModal(true);
+  }, [upstoxToken]);
 
   // Check for pending positions from RatioSpreadAnalyzer on mount and on focus
   const consumePending = useCallback(() => {
@@ -78,22 +76,39 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
   }, [consumePending]);
 
   // Derive WebSocket instrument keys from ALL strategy tabs' positions
+  // Also include pendingExternal positions immediately so WS subscribes before
+  // positions flow through the full MTMAnalyzer render pipeline.
+  // Use a stable array ref — only update when sorted key string actually changes
+  // This prevents useOptionChainWebSocket from firing on every positions re-render
+  const wsInstrumentKeysRef = useRef<string[]>([]);
   const wsInstrumentKeys = useMemo(() => {
     const keysSet = new Set<string>();
-
     allMtmPositions.forEach(pos => {
       if (pos.instrumentKey) keysSet.add(pos.instrumentKey);
     });
-
-    // Add spot index keys for each unique instrument name across all tabs
-    const instrumentNames = new Set(allMtmPositions.map(p => p.instrument?.toUpperCase()).filter(Boolean));
+    // Include positions still pending (not yet consumed by MTMAnalyzer) so the
+    // WebSocket subscription is sent as soon as positions arrive, not after
+    // they've been processed through multiple React render cycles.
+    pendingExternal?.positions.forEach(pos => {
+      if (pos.instrumentKey) keysSet.add(pos.instrumentKey);
+    });
+    const instrumentNames = new Set([
+      ...allMtmPositions.map(p => p.instrument?.toUpperCase()),
+      ...(pendingExternal?.positions.map(p => p.instrument?.toUpperCase()) ?? []),
+    ].filter(Boolean) as string[]);
     instrumentNames.forEach(name => {
       const spotKey = SPOT_KEY_MAP[name];
       if (spotKey) keysSet.add(spotKey);
     });
-
-    return Array.from(keysSet);
-  }, [allMtmPositions]);
+    const next = Array.from(keysSet).sort();
+    const prev = wsInstrumentKeysRef.current;
+    // Return the same array reference if content hasn't changed
+    if (next.length === prev.length && next.every((k, i) => k === prev[i])) {
+      return prev;
+    }
+    wsInstrumentKeysRef.current = next;
+    return next;
+  }, [allMtmPositions, pendingExternal]);
 
   // Spot instrument keys (just the index keys) for MTMAnalyzer
   const spotInstrumentKeys = useMemo(() => {
@@ -103,11 +118,11 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
       .filter(Boolean) as string[];
   }, [allMtmPositions]);
 
-  // WebSocket connection
+  // WebSocket connection — enabled as soon as token exists, keys added as positions arrive
   const { isConnected } = useOptionChainWebSocket({
     token: upstoxToken,
     instrumentKeys: wsInstrumentKeys,
-    enabled: upstoxToken !== '' && wsInstrumentKeys.length > 0,
+    enabled: upstoxToken !== '',
   });
 
   const bgColor = theme === 'light' ? '#f8f9fa' : '#0a0a0a';
@@ -302,6 +317,7 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
                 onOpenChart={() => setShowChart(true)}
                 onPositionsChange={setMtmPositions}
                 onAllPositionsChange={setAllMtmPositions}
+                onAllStrategiesChange={setAllStrategies}
                 externalPositions={pendingExternal}
                 onExternalPositionsConsumed={() => setPendingExternal(null)}
                 onStrategyCountChange={setStrategyCount}
@@ -343,13 +359,13 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
 
               <Panel defaultSize={40} minSize={20}>
                 <div style={{ height: '100%', overflow: 'hidden', position: 'relative' }}>
-                  <MTMChart
+                  <AnalyzerPnL
                     strategyId={activeStrategy}
                     positions={mtmPositions}
+                    allStrategies={allStrategies.filter((_, i) => i === activeStrategy)}
                     theme={theme}
-                    embedded={true}
                     strategyName={strategyName}
-                    exitEvent={exitEvents[activeStrategy] ?? undefined}
+                    exitEvent={exitEvents[activeStrategy] ?? null}
                   />
                 </div>
               </Panel>

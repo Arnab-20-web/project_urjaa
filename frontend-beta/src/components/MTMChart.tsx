@@ -131,8 +131,9 @@ function calculateCombinedMTM(candlesMap: Map<string, any[]>, positions: Positio
     const entryTimestampSeconds = Math.floor(position.entryDateTime / 1000);
 
     // Always filter candles from position entry time and use entryLTP as reference price.
-    // This ensures the MTM line reflects actual P&L from entry, not from market open.
-    const filterTimestamp = entryTimestampSeconds;
+    // Floor to the minute so the 1-min candle that contains the entry second is included
+    // (e.g. entry at 10:41:23 → candle at 10:41:00 is included, not skipped).
+    const filterTimestamp = Math.floor(entryTimestampSeconds / 60) * 60;
     const referencePrice = position.entryLTP;
 
     const qty = position.totalQty || position.lotSize;
@@ -158,20 +159,12 @@ function calculateCombinedMTM(candlesMap: Map<string, any[]>, positions: Positio
 
   mtmData.sort((a, b) => (a.time as number) - (b.time as number));
 
-  // Prepend a zero-value anchor at 9:15 AM of the entry day so the MTM line
-  // starts flat at zero from market open — this eliminates the diagonal connector
-  // line that lightweight-charts draws from the chart left-edge to the first point,
-  // and also ensures entry markers render correctly (not at the first data point).
+  // Prepend a zero-value anchor one minute before the first data point so the
+  // MTM line starts at zero right at entry — no gap, no diagonal connector.
   if (mtmData.length > 0) {
     const firstTs = mtmData[0].time as number;
-    const firstDate = new Date(firstTs * 1000);
-    const istDate = new Date(firstDate.toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-    const marketOpenSec = getMarketOpenSecondsForDate(
-      istDate.getFullYear(), istDate.getMonth(), istDate.getDate()
-    );
-    if (marketOpenSec < firstTs) {
-      mtmData.unshift({ time: marketOpenSec as any, value: 0 });
-    }
+    const anchorTs = firstTs - 60; // one candle before
+    mtmData.unshift({ time: anchorTs as any, value: 0 });
   }
 
   return mtmData;
@@ -522,6 +515,10 @@ const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>
     if (chartOpened) setChartOpened(false); // keep state in sync for other effects
   }
 
+  // Keep a stable ref to fetchAllPositionsChart so effects always call the latest version
+  const fetchAllPositionsChartRef = useRef(fetchAllPositionsChart);
+  useEffect(() => { fetchAllPositionsChartRef.current = fetchAllPositionsChart; }, [fetchAllPositionsChart]);
+
   // In embedded mode, auto-load chart when positions change or strategy tab switches.
   // chartOpened (ref) guards against reloading on every live tick — only reload when
   // the chart hasn't been opened yet for the current strategy.
@@ -534,14 +531,14 @@ const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>
     }
     prevPositionCountRef.current = positions.length;
     chartOpenedRef.current = true;
-    fetchAllPositionsChart();
+    fetchAllPositionsChartRef.current();
   }, [positions.length, embedded, strategyId]); // strategyId triggers reload on tab switch
 
   // Auto-refresh chart when mode changes (only if chart was manually opened before)
   useEffect(() => {
     // Only refresh if chart was previously opened by user
     if (chartOpened && positions.length > 0) {
-      fetchAllPositionsChart();
+      fetchAllPositionsChartRef.current();
     }
   }, [chartMode]); // Only trigger when mode changes
 
@@ -594,7 +591,7 @@ const MTMChart = forwardRef<MTMChartRef, MTMChartProps & { embedded?: boolean }>
 
     // For embedded mode: auto-load data if not yet loaded
     if (!chartOpened && positions.length > 0) {
-      fetchAllPositionsChart();
+      fetchAllPositionsChartRef.current();
     }
 
     // Retry placing the exit marker every 300ms until series are populated.
