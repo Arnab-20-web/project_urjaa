@@ -16,7 +16,7 @@ function question(query) {
 
 async function setupEnv() {
   console.log('\n=================================================');
-  console.log('  BACKEND ENVIRONMENT CONFIGURATION');
+  console.log('  ALPHAHEGE BACKEND ENVIRONMENT CONFIGURATION');
   console.log('=================================================\n');
 
   // Check if .env already exists
@@ -31,9 +31,9 @@ async function setupEnv() {
 
   console.log('Please provide the following configuration values:\n');
 
-  // UPSTOX Configuration
-  console.log('--- UPSTOX API CONFIGURATION ---');
-  const upstoxToken = await question('UPSTOX_ACCESS_TOKEN (your upstox access token): ');
+  // AlphaHedge / Upstox Configuration
+  console.log('--- ALPHAHEGE API CONFIGURATION ---');
+  const upstoxToken = await question('ALPHAHEGE_ACCESS_TOKEN (your AlphaHedge access token): ');
   const instrumentKey = await question('INSTRUMENT_KEY (e.g., NSE_INDEX|Nifty 50) [default: NSE_INDEX|Nifty 50]: ') || 'NSE_INDEX|Nifty 50';
   const expiryDates = await question('EXPIRY_DATES (comma-separated, e.g., 2026-01-20,2026-01-27) [default: 2026-01-20,2026-01-27]: ') || '2026-01-20,2026-01-27';
 
@@ -51,7 +51,7 @@ async function setupEnv() {
 
   // Create .env content
   const envContent = `# ============================================
-# UPSTOX API CONFIGURATION
+# ALPHAHEGE API CONFIGURATION
 # ============================================
 UPSTOX_ACCESS_TOKEN=${upstoxToken}
 INSTRUMENT_KEY=${instrumentKey}
@@ -83,7 +83,7 @@ PORT=${port}
   // Write .env file
   fs.writeFileSync(envPath, envContent);
   console.log('\n=================================================');
-  console.log('  ✓ .env file created successfully!');
+  console.log('  ✓ AlphaHedge .env file created successfully!');
   console.log(`  Location: ${envPath}`);
   console.log('=================================================\n');
 
