@@ -13,7 +13,7 @@ const configHTML = `
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Optionlogy Configuration</title>
+    <title>AlphaHedge Configuration</title>
     <style>
         * {
             margin: 0;
@@ -227,7 +227,7 @@ const configHTML = `
 </head>
 <body>
     <div class="container">
-        <h1>🚀 Optionlogy Configuration</h1>
+        <h1>🚀 AlphaHedge Configuration</h1>
         <p class="subtitle">Configure your API credentials to get started</p>
 
         <div id="existingConfig" class="existing-config" style="display: none;">
@@ -236,14 +236,14 @@ const configHTML = `
         </div>
 
         <form id="configForm">
-            <!-- UPSTOX Section -->
+            <!-- AlphaHedge Section -->
             <div class="section">
-                <h2>📈 UPSTOX API Configuration</h2>
+                <h2>📈 AlphaHedge API Configuration</h2>
 
                 <div class="form-group">
                     <label for="upstoxToken">Access Token *</label>
                     <input type="text" id="upstoxToken" name="upstoxToken" required>
-                    <div class="small-text">Your Upstox API access token</div>
+                    <div class="small-text">Your AlphaHedge API access token</div>
                 </div>
 
                 <div class="form-group">
@@ -254,14 +254,14 @@ const configHTML = `
                 </div>
             </div>
 
-            <!-- DHAN Section -->
+            <!-- AlphaHedge MCX Section -->
             <div class="section">
-                <h2>📊 DHAN API Configuration</h2>
+                <h2>📊 AlphaHedge MCX Configuration</h2>
 
                 <div class="form-group">
                     <label for="dhanToken">Access Token</label>
                     <input type="text" id="dhanToken" name="dhanToken">
-                    <div class="small-text">Your Dhan API access token (optional)</div>
+                    <div class="small-text">Your AlphaHedge MCX access token (optional)</div>
                 </div>
 
                 <div class="form-group">
@@ -363,7 +363,7 @@ const configHTML = `
                         document.getElementById('existingConfig').style.display = 'block';
 
                         // Populate form with existing values
-                        if (data.config.UPSTOX_ACCESS_TOKEN) document.getElementById('upstoxToken').value = data.config.UPSTOX_ACCESS_TOKEN;
+                        if (data.config.ALPHAHEDGE_ACCESS_TOKEN) document.getElementById('upstoxToken').value = data.config.ALPHAHEDGE_ACCESS_TOKEN;
 
                         // Load instrument configurations
                         if (data.config.INSTRUMENT_CONFIGS) {
@@ -483,14 +483,14 @@ function createEnvContent(config) {
     }
 
     return `# ============================================
-# UPSTOX API CONFIGURATION
+# ALPHAHEDGE API CONFIGURATION
 # ============================================
-UPSTOX_ACCESS_TOKEN=${config.upstoxToken || ''}
+ALPHAHEDGE_ACCESS_TOKEN=${config.upstoxToken || ''}
 INSTRUMENT_CONFIGS=${instrumentConfigsJSON}
 
 
 # ============================================
-# DHAN API CONFIGURATION
+# ALPHAHEDGE MCX CONFIGURATION
 # ============================================
 DHAN_ACCESS_TOKEN=${config.dhanToken || ''}
 DHAN_CLIENT_ID=${config.dhanClientId || ''}
@@ -709,7 +709,7 @@ const server = http.createServer((req, res) => {
 
 server.listen(CONFIG_PORT, () => {
     console.log('\n╔════════════════════════════════════════════════╗');
-    console.log('║   🚀 OPTIONLOGY CONFIGURATION SERVER          ║');
+    console.log('║   🚀 ALPHAHEDGE CONFIGURATION SERVER           ║');
     console.log('╚════════════════════════════════════════════════╝\n');
     console.log(`📱 Open your browser and navigate to:\n`);
     console.log(`   http://localhost:${CONFIG_PORT}\n`);
