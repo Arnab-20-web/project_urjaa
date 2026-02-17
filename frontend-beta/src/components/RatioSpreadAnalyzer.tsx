@@ -2382,10 +2382,10 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
             {/* Header */}
             <div style={{ marginBottom: '24px' }}>
               <div style={{ fontSize: '18px', fontWeight: '700', color: theme === 'dark' ? '#f1f5f9' : '#111827', marginBottom: '6px' }}>
-                Connect to Upstox
+                Connect to AlphaHedge Server
               </div>
               <div style={{ fontSize: '13px', color: theme === 'dark' ? '#6b7280' : '#9ca3af', lineHeight: '1.5' }}>
-                Enter your Upstox access token to enable live market data. This will be saved for your current browser session.
+                Enter your AlphaHedge Server access token to enable live market data. This will be saved for your current browser session.
               </div>
             </div>
 
@@ -2396,7 +2396,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
               </label>
               <textarea
                 rows={3}
-                placeholder="Paste your Upstox access token here..."
+                placeholder="Paste your AlphaHedge Server access token here..."
                 value={tokenInput}
                 onChange={e => setTokenInput(e.target.value)}
                 style={{

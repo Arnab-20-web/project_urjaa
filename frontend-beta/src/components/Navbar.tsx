@@ -107,7 +107,7 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
               color: textColor,
               letterSpacing: '0.5px'
             }}>
-              optionology
+              AlphaHedge
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               <span style={{
