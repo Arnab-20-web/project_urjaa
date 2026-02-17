@@ -29,7 +29,7 @@ type Config struct {
 
 func LoadConfig() *Config {
 	cfg := &Config{
-		AccessToken:    getEnv("UPSTOX_ACCESS_TOKEN", ""),
+		AccessToken:    getEnv("ALPHAHEDGE_ACCESS_TOKEN", ""),
 
 		// Dhan credentials and settings
 		DhanAccessToken:     getEnv("DHAN_ACCESS_TOKEN", ""),

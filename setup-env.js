@@ -53,7 +53,7 @@ async function setupEnv() {
   const envContent = `# ============================================
 # ALPHAHEDGE API CONFIGURATION
 # ============================================
-UPSTOX_ACCESS_TOKEN=${upstoxToken}
+ALPHAHEDGE_ACCESS_TOKEN=${upstoxToken}
 INSTRUMENT_KEY=${instrumentKey}
 EXPIRY_DATES=${expiryDates}
 
