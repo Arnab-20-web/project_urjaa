@@ -399,10 +399,10 @@ interface UseOptionChainWebSocketProps {
 }
 
 export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseOptionChainWebSocketProps) => {
-  const instrumentKeysRef = useRef<string[]>(instrumentKeys);
+  // Start with empty array — the subscription effect below handles the initial subscribe
+  const instrumentKeysRef = useRef<string[]>([]);
   const { setConnected, setWebSocket, updateMarketData } = useMarketDataStore();
 
-  // Redux integration for subscription management
   const componentId = useId();
   const dispatch = useAppDispatch();
 
@@ -412,56 +412,66 @@ export const useOptionChainWebSocket = ({ token, instrumentKeys, enabled }: UseO
     connectSingleton(token, updateMarketData, setConnected, setWebSocket);
   }, [token, enabled, updateMarketData, setConnected, setWebSocket]);
 
-  // Subscribe / unsubscribe when instrument keys change
+  // Single effect handles mount (initial subscribe), updates (diff), and unmount (cleanup).
+  // instrumentKeysRef starts empty so first run treats all keys as new → subscribe all.
   useEffect(() => {
+    if (!enabled || !token) return;
+
     const previousKeys = instrumentKeysRef.current;
     const keysToAdd = instrumentKeys.filter(k => !previousKeys.includes(k));
     const keysToRemove = previousKeys.filter(k => !instrumentKeys.includes(k));
 
-    // Unsubscribe removed keys
+    // Unsubscribe removed keys (only if no other component needs them)
     if (keysToRemove.length > 0) {
       dispatch(unsubscribeAction({ componentId, instrumentKeys: keysToRemove }));
-      const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-      const keysToUnsubFromWs = keysToRemove.filter(k => {
-        const record = currentSubscribedKeys[k];
-        return !record || record.refCount === 0;
+      const subscribed = store.getState().subscription.subscribedKeys;
+      const toUnsub = keysToRemove.filter(k => {
+        const rec = subscribed[k];
+        return !rec || rec.refCount === 0;
       });
-      if (keysToUnsubFromWs.length > 0) {
-        sendUnsubscribe(keysToUnsubFromWs);
-        console.log(`📤 Unsubscribed ${keysToUnsubFromWs.length} instruments`);
+      if (toUnsub.length > 0) {
+        sendUnsubscribe(toUnsub);
+        console.log(`📤 Unsubscribed ${toUnsub.length} instruments`);
       }
     }
 
-    // Subscribe new keys
+    // Subscribe new keys (skip any already subscribed by another component)
     if (keysToAdd.length > 0) {
-      const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-      const newKeysToSub = keysToAdd.filter(k => !currentSubscribedKeys[k]);
       dispatch(subscribeAction({ componentId, instrumentKeys: keysToAdd }));
-      if (newKeysToSub.length > 0) {
-        sendSubscribe(newKeysToSub);
-        console.log(`📥 Subscribed ${newKeysToSub.length} instruments`);
-      } else {
-        console.log(`ℹ️ All ${keysToAdd.length} new instruments already subscribed`);
+      const subscribed = store.getState().subscription.subscribedKeys;
+      // After dispatch the refCount is already incremented — only send WS message
+      // for keys whose refCount just became 1 (i.e. we are the first subscriber)
+      const toSub = keysToAdd.filter(k => {
+        const rec = subscribed[k];
+        return rec && rec.refCount === 1;
+      });
+      if (toSub.length > 0) {
+        sendSubscribe(toSub);
+        console.log(`📥 Subscribed ${toSub.length} new instruments (${keysToAdd.length - toSub.length} already shared)`);
+      } else if (keysToAdd.length > 0) {
+        console.log(`ℹ️ All ${keysToAdd.length} instruments already shared by another component`);
       }
     }
 
     instrumentKeysRef.current = instrumentKeys;
-  }, [instrumentKeys, componentId, dispatch]);
 
-  // On first mount: subscribe initial keys
-  useEffect(() => {
-    if (!enabled || !token || instrumentKeysRef.current.length === 0) return;
-    const currentSubscribedKeys = store.getState().subscription.subscribedKeys;
-    const keysToSub = instrumentKeysRef.current.filter(k => !currentSubscribedKeys[k]);
-    dispatch(subscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
-    if (keysToSub.length > 0) {
-      sendSubscribe(keysToSub);
-    }
+    // Cleanup: unsubscribe all this component's keys when it unmounts
     return () => {
-      dispatch(unsubscribeAction({ componentId, instrumentKeys: instrumentKeysRef.current }));
+      const keys = instrumentKeysRef.current;
+      if (keys.length === 0) return;
+      dispatch(unsubscribeAction({ componentId, instrumentKeys: keys }));
+      const subscribed = store.getState().subscription.subscribedKeys;
+      const toUnsub = keys.filter(k => {
+        const rec = subscribed[k];
+        return !rec || rec.refCount === 0;
+      });
+      if (toUnsub.length > 0) {
+        sendUnsubscribe(toUnsub);
+        console.log(`🔌 Unmount: unsubscribed ${toUnsub.length} instruments`);
+      }
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [instrumentKeys, enabled, token]);
 
   return {
     isConnected: useMarketDataStore((state) => state.isConnected),

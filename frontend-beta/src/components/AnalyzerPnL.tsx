@@ -402,7 +402,6 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
     clearSeries();
 
     try {
-      const mode = chartModeRef.current;
       const todayEnd = new Date(); todayEnd.setHours(23, 59, 59, 999);
       const from = todayEnd.getTime();
 
@@ -413,7 +412,10 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
 
       const allPos = strategies.flatMap(s => s.positions);
       const earliestEntry = Math.min(...allPos.map(p => p.entryDateTime));
-      const untilMs = mode === 'history' ? earliestEntry : from;
+      // Always paginate back to entry time so historical positions always have candle data.
+      // In history mode we go back further (to the entry day); live mode also needs this
+      // when the entry was placed on a previous day.
+      const untilMs = earliestEntry;
 
       // Collect all unique keys to fetch
       const allOptionKeys = [...new Set(allPos.map(p => p.instrumentKey))];

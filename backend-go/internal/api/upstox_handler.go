@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strings"
@@ -1789,4 +1792,61 @@ func (h *Handler) GetSpreadData(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
+}
+
+// GetMargin proxies the margin calculation request to Upstox API.
+// POST /api/margin
+// Body: { "instruments": [{ "instrument_key": "...", "quantity": 1, "transaction_type": "BUY", "product": "D", "price": 0 }] }
+func (h *Handler) GetMargin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(Response{Success: false, Error: "method not allowed, use POST"})
+		return
+	}
+
+	// Read the incoming request body
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(Response{Success: false, Error: "failed to read request body"})
+		return
+	}
+	defer r.Body.Close()
+
+	// Forward to Upstox margin API
+	upstoxURL := fmt.Sprintf("%s/charges/margin", UpstoxBaseURL)
+	req, err := http.NewRequest("POST", upstoxURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(Response{Success: false, Error: "failed to create upstream request"})
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", h.upstoxClient.AccessToken))
+
+	resp, err := h.upstoxClient.HTTPClient.Do(req)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		json.NewEncoder(w).Encode(Response{Success: false, Error: "failed to reach Upstox API: " + err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(resp.Body)
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(Response{Success: false, Error: "failed to read Upstox response"})
+		return
+	}
+
+	// Pass through the raw Upstox response
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	w.Write(respBytes)
 }

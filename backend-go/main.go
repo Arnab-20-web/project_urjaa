@@ -100,6 +100,7 @@ func main() {
 	router.HandleFunc("/api/series-config", handler.GetSeriesConfig).Methods("GET")
 	router.HandleFunc("/api/instruments", handler.GetInstruments).Methods("GET")
 	router.HandleFunc("/api/spread-data", handler.GetSpreadData).Methods("GET")
+	router.HandleFunc("/api/margin", handler.GetMargin).Methods("POST")
 	router.HandleFunc("/api/reload", handler.ReloadData).Methods("POST")
 	router.HandleFunc("/api/health", handler.Health).Methods("GET")
 

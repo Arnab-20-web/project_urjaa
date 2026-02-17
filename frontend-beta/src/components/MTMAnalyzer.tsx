@@ -3,6 +3,7 @@ import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-dat
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import AnalyzerPnL from './AnalyzerPnL';
+import { fetchMargin, MarginResult } from './BasketOrder';
 
 
 export const INITIAL_STRATEGY_COUNT = 5;
@@ -862,6 +863,38 @@ export default function MTMAnalyzer({
   // Calculate total P&L
   const totalPnL = useMemo(() => {
     return positions.reduce((sum, pos) => sum + pos.pnl, 0);
+  }, [positions]);
+
+  // Margin state for active strategy positions
+  const [posMargin, setPosMargin] = useState<MarginResult | null>(null);
+  const [posMarginLoading, setPosMarginLoading] = useState(false);
+  const posMarginTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (positions.length === 0) { setPosMargin(null); return; }
+    if (posMarginTimerRef.current) clearTimeout(posMarginTimerRef.current);
+    posMarginTimerRef.current = setTimeout(async () => {
+      setPosMarginLoading(true);
+      // Convert Position[] to BasketOrderItem-compatible shape for fetchMargin
+      const asItems = positions.map(p => ({
+        id: p.id,
+        instrument: p.instrument,
+        instrumentKey: p.instrumentKey,
+        strike: p.strike,
+        optionType: p.optionType,
+        expiry: p.expiry,
+        transactionType: p.transactionType,
+        lotSize: Math.round(p.totalQty / (p.lotSize || 1)),
+        lots: p.lotSize,
+        price: p.currentLTP,
+        orderType: 'MARKET' as const,
+        status: 'PENDING' as const,
+      }));
+      const result = await fetchMargin(asItems);
+      setPosMargin(result);
+      setPosMarginLoading(false);
+    }, 800);
+    return () => { if (posMarginTimerRef.current) clearTimeout(posMarginTimerRef.current); };
   }, [positions]);
 
   // Download: P&L CSV + chart PNG in a named folder (via sequential <a> clicks)
@@ -2381,6 +2414,52 @@ export default function MTMAnalyzer({
             </div>
           )}
         </div>
+
+        {/* Margin strip — broker-terminal style, shown when positions exist */}
+        {positions.length > 0 && (posMargin || posMarginLoading) && (
+          <div style={{
+            borderTop: `1px solid ${cardBorder}`,
+            background: theme === 'dark' ? 'rgba(59,130,246,0.04)' : 'rgba(59,130,246,0.03)',
+            display: 'flex',
+            alignItems: 'center',
+            padding: '0',
+            flexShrink: 0,
+            overflowX: 'auto',
+            height: '46px',
+          }}>
+            {posMarginLoading ? (
+              <span style={{ fontSize: '11px', color: subtleTextColor, fontStyle: 'italic', padding: '0 16px' }}>Fetching margin…</span>
+            ) : posMargin ? (() => {
+              const m = posMargin.margins?.[0];
+              const fmt = (v: number) => v >= 1000 ? `₹${(v / 1000).toFixed(2)}K` : `₹${v.toFixed(2)}`;
+              const cells: { label: string; value: string; accent?: boolean }[] = [
+                { label: 'SPAN', value: fmt(m?.span_margin ?? 0) },
+                { label: 'EXPOSURE', value: fmt(m?.exposure_margin ?? 0) },
+                { label: 'EQUITY', value: fmt(m?.equity_margin ?? 0) },
+                { label: 'PREMIUM', value: fmt(m?.net_buy_premium ?? 0) },
+                { label: 'REQUIRED', value: fmt(posMargin.required_margin), accent: true },
+                { label: 'TOTAL', value: fmt(posMargin.final_margin), accent: true },
+              ];
+              return (
+                <>
+                  <div style={{ padding: '0 14px', borderRight: `1px solid ${cardBorder}`, height: '100%', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
+                    <span style={{ fontSize: '10px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.8px', textTransform: 'uppercase' }}>Margin</span>
+                  </div>
+                  {cells.map((c, i) => (
+                    <div key={c.label} style={{
+                      display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+                      padding: '0 16px', height: '100%', flexShrink: 0,
+                      borderRight: i < cells.length - 1 ? `1px solid ${cardBorder}` : 'none',
+                    }}>
+                      <span style={{ fontSize: '9px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '2px' }}>{c.label}</span>
+                      <span style={{ fontSize: '13px', fontWeight: '700', color: c.accent ? '#3b82f6' : textColor, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
+                    </div>
+                  ))}
+                </>
+              );
+            })() : null}
+          </div>
+        )}
 
         {/* MTM Chart — only shown in standalone (non-embedded) mode; embedded mode uses the right-panel AnalyzerPnL */}
         {!embedded && positions.length > 0 && (

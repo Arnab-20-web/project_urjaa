@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 
 // ── Execute Destination Modal ──────────────────────────────────────────────────
 interface ExecuteDestinationModalProps {
@@ -282,6 +282,23 @@ interface BasketOrderPanelProps {
 
 export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrder, onExecuteAll, onClearAll, isExecuting }: BasketOrderPanelProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const [margin, setMargin] = useState<MarginResult | null>(null);
+  const [marginLoading, setMarginLoading] = useState(false);
+  const marginTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Re-fetch margin whenever pending items change (debounced 600ms)
+  useEffect(() => {
+    const pending = items.filter(i => i.status === 'PENDING');
+    if (pending.length === 0) { setMargin(null); return; }
+    if (marginTimerRef.current) clearTimeout(marginTimerRef.current);
+    marginTimerRef.current = setTimeout(async () => {
+      setMarginLoading(true);
+      const result = await fetchMargin(items);
+      setMargin(result);
+      setMarginLoading(false);
+    }, 600);
+    return () => { if (marginTimerRef.current) clearTimeout(marginTimerRef.current); };
+  }, [items]);
 
   const bg      = isDark ? '#111114' : '#ffffff';
   const border  = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.09)';
@@ -462,6 +479,47 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrde
                 </table>
               )}
             </div>
+
+            {/* Margin strip — broker-terminal style */}
+            {(margin || marginLoading) && (
+              <div style={{
+                padding: '8px 20px',
+                borderTop: `1px solid ${border}`,
+                background: isDark ? 'rgba(59,130,246,0.04)' : 'rgba(59,130,246,0.03)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '0',
+                flexShrink: 0,
+                overflowX: 'auto',
+              }}>
+                {marginLoading ? (
+                  <span style={{ fontSize: '11px', color: subtle, fontStyle: 'italic' }}>Fetching margin…</span>
+                ) : margin ? (() => {
+                  const fmt = (v: number) => v >= 1000
+                    ? `₹${(v / 1000).toFixed(2)}K`
+                    : `₹${v.toFixed(2)}`;
+                  const cells: { label: string; value: string; highlight?: boolean }[] = [
+                    { label: 'SPAN', value: fmt(margin.margins?.[0]?.span_margin ?? 0) },
+                    { label: 'EXPOSURE', value: fmt(margin.margins?.[0]?.exposure_margin ?? 0) },
+                    { label: 'EQUITY', value: fmt(margin.margins?.[0]?.equity_margin ?? 0) },
+                    { label: 'PREMIUM', value: fmt(margin.margins?.[0]?.net_buy_premium ?? 0) },
+                    { label: 'REQUIRED', value: fmt(margin.required_margin), highlight: true },
+                    { label: 'TOTAL', value: fmt(margin.final_margin), highlight: true },
+                  ];
+                  return cells.map((c, i) => (
+                    <div key={c.label} style={{
+                      display: 'flex', flexDirection: 'column', alignItems: 'center',
+                      padding: '0 14px',
+                      borderRight: i < cells.length - 1 ? `1px solid ${border}` : 'none',
+                      flexShrink: 0,
+                    }}>
+                      <span style={{ fontSize: '9px', fontWeight: '700', color: subtle, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '1px' }}>{c.label}</span>
+                      <span style={{ fontSize: '12px', fontWeight: '700', color: c.highlight ? '#3b82f6' : text, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
+                    </div>
+                  ));
+                })() : null}
+              </div>
+            )}
 
             {/* Footer */}
             <div style={{
@@ -686,6 +744,50 @@ function BasketTableRow({ item, isDark, onRemove, onCloseOrder, isEven, border, 
 //  useBasketOrder — hook that manages basket state + execution logic
 // ══════════════════════════════════════════════════════════════════════════════
 const BACKEND_URL = 'http://localhost:8080';
+
+// ── Margin types ──────────────────────────────────────────────────────────────
+export interface MarginData {
+  span_margin: number;
+  exposure_margin: number;
+  equity_margin: number;
+  net_buy_premium: number;
+  additional_margin: number;
+  total_margin: number;
+  tender_margin: number;
+}
+
+export interface MarginResult {
+  margins: MarginData[];
+  required_margin: number;
+  final_margin: number;
+}
+
+// Fetch margin for a list of basket items from our backend proxy
+export async function fetchMargin(items: BasketOrderItem[]): Promise<MarginResult | null> {
+  const pending = items.filter(i => i.status === 'PENDING');
+  if (pending.length === 0) return null;
+  try {
+    const instruments = pending.map(item => ({
+      instrument_key: item.instrumentKey,
+      quantity: item.lots * item.lotSize,
+      transaction_type: item.transactionType,
+      product: 'D', // Delivery/NRML for options
+      price: item.price,
+    }));
+    const res = await fetch(`${BACKEND_URL}/api/margin`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruments }),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    // Upstox response: { status: "success", data: { margins: [...], required_margin, final_margin } }
+    if (json?.status === 'success' && json?.data) return json.data as MarginResult;
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 async function submitOrder(item: BasketOrderItem): Promise<void> {
   const body = {
