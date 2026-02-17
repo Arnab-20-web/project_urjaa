@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import alphaHedgeLogo from './assets/alpha-hedge.png'
+import alphaHedgeLogo from './assets/alpha round blue.png'
 import Navbar from './components/Navbar'
 import Home from './components/Home'
 import Dashboard from './components/Dashboard'
@@ -118,9 +118,6 @@ function App() {
         bottom: '16px',
         right: '16px',
         zIndex: 9999,
-        display: 'flex',
-        alignItems: 'center',
-        gap: '7px',
         pointerEvents: 'none',
         opacity: 0.65,
       }}>
@@ -128,20 +125,11 @@ function App() {
           src={alphaHedgeLogo}
           alt="AlphaHedge"
           style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '50%',
-            objectFit: 'cover',
+            width: '42px',
+            height: '42px',
+            objectFit: 'contain',
           }}
         />
-        <span style={{
-          fontSize: '12px',
-          fontWeight: '600',
-          color: theme === 'light' ? '#000000' : '#ffffff',
-          letterSpacing: '0.5px',
-        }}>
-          AlphaHedge
-        </span>
       </div>
     </div>
   )

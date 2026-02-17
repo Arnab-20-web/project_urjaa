@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import alphaHedgeLogo from '../assets/alpha-hedge.png';
+import alphaHedgeLogo from '../assets/alpha white (2).jpg.jpeg';
 import { useAppSelector } from '../store';
 import { selectSubscribedKeys } from '../store/slices/subscriptionSlice';
 
@@ -92,23 +92,15 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
             src={alphaHedgeLogo}
             alt="Optionology Logo"
             style={{
-              height: '46px',
-              width: '46px',
-              borderRadius: '50%',
-              objectFit: 'cover',
-              border: '2px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 2px 8px rgba(0, 0, 0, 0.3)'
+              height: '36px',
+              width: 'auto',
+              borderRadius: '0',
+              objectFit: 'contain',
+              border: 'none',
+              boxShadow: 'none'
             }}
           />
           <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-            <span style={{
-              fontSize: '16px',
-              fontWeight: '600',
-              color: textColor,
-              letterSpacing: '0.5px'
-            }}>
-              AlphaHedge
-            </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               <span style={{
                 width: '6px',
