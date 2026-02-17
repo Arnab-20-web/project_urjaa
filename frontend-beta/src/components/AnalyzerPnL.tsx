@@ -15,6 +15,37 @@ import {
 } from 'lightweight-charts';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 
+// ── Tooltip Types ──────────────────────────────────────────────────────────────
+
+interface TooltipPosLTP {
+  instrument: string;
+  optionType: 'CE' | 'PE';
+  strike: number;
+  transactionType: 'BUY' | 'SELL';
+  entryLTP: number;
+  ltpAtTime: number;   // LTP at crosshair time
+  change: number;      // ltpAtTime - entryLTP
+  changePct: number;
+}
+
+interface TooltipRow {
+  label: string;
+  color: string;
+  entryLTP: number;
+  currentLTP: number;
+  pnl: number;
+  posLTPs: TooltipPosLTP[];
+}
+
+interface TooltipState {
+  visible: boolean;
+  x: number;
+  y: number;
+  time: string;
+  mtmRows: TooltipRow[];
+  spotRows: { label: string; color: string; price: number }[];
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 interface Position {
@@ -236,6 +267,8 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
   const prevTimestampsRef = useRef<Map<string, number>>(new Map());
   const isFetchingRef = useRef(false);
   const chartLoadedRef = useRef(false);
+  // Candles map kept for tooltip lookups (instrumentKey -> sorted candles)
+  const candlesMapRef = useRef<Map<string, any[]>>(new Map());
   const prevStrategyIdRef = useRef(strategyId);
 
   // Per-series specs (positions + label) — kept in sync by fetchAndBuild for WS updates
@@ -257,6 +290,11 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
   const [isLoading, setIsLoading] = useState(false);
   const chartModeRef = useRef(chartMode);
   chartModeRef.current = chartMode;
+
+  // ── Tooltip state ─────────────────────────────────────────────────────────
+  const [tooltip, setTooltip] = useState<TooltipState>({
+    visible: false, x: 0, y: 0, time: '', mtmRows: [], spotRows: [],
+  });
 
   // ── Series visibility toggles ─────────────────────────────────────────────
   type SeriesToggle = { label: string; color: string; kind: 'mtm' | 'spot'; idx: number; visible: boolean };
@@ -395,6 +433,8 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
         candlesMap.set(key, result.candles);
         if (result.prevTimestamp) prevTimestampsRef.current.set(key, result.prevTimestamp);
       });
+      // Keep a ref copy for crosshair tooltip lookups
+      candlesMapRef.current = candlesMap;
 
       chart.applyOptions({ rightPriceScale: { visible: true, borderColor: isDark ? 'rgba(255,255,255,0.1)' : 'rgba(0,0,0,0.1)' } });
 
@@ -566,6 +606,108 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
 
   const fetchRef = useRef(fetchAndBuild);
   useEffect(() => { fetchRef.current = fetchAndBuild; }, [fetchAndBuild]);
+
+  // ── Crosshair tooltip ─────────────────────────────────────────────────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    const el = containerRef.current;
+    if (!chart || !el) return;
+
+    const handler = (param: any) => {
+      if (!param.time || !param.point) {
+        setTooltip(t => ({ ...t, visible: false }));
+        return;
+      }
+
+      const rect = el.getBoundingClientRect();
+      const x = rect.left + param.point.x;
+      const y = rect.top + param.point.y;
+
+      const timeLabel = new Date(param.time * 1000).toLocaleString('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit', minute: '2-digit', hour12: false,
+        day: '2-digit', month: 'short',
+      });
+
+      // MTM rows — one per strategy series
+      const specs = seriesSpecsRef.current;
+      const candlesMap = candlesMapRef.current;
+
+      // Helper: find closest candle close at or before timeSec for a given key
+      const ltpAtTime = (key: string, timeSec: number): number => {
+        const candles = candlesMap.get(key);
+        if (!candles || candles.length === 0) return 0;
+        const sorted = candles.slice().sort((a, b) => a[0] - b[0]);
+        let best: number | null = null;
+        for (const c of sorted) {
+          const sec = Math.floor(c[0] / 1000);
+          if (sec <= timeSec) best = c[4];
+          else break;
+        }
+        return best ?? 0;
+      };
+
+      const mtmRows: TooltipRow[] = specs.map((spec, idx) => {
+        const data = strategyMtmDataRef.current[idx] ?? [];
+        const filtered = data.filter(d => (d.time as number) <= param.time);
+        const pt = data.find(d => (d.time as number) === param.time)
+          ?? (filtered.length > 0 ? filtered[filtered.length - 1] : undefined);
+        const pnl = pt ? (pt.value as number) : 0;
+
+        // Per-position LTP at hovered time
+        const posLTPs: TooltipPosLTP[] = spec.positions.map(p => {
+          const ltp = ltpAtTime(p.instrumentKey, param.time as number);
+          const change = ltp > 0 ? ltp - p.entryLTP : 0;
+          const changePct = p.entryLTP > 0 ? (change / p.entryLTP) * 100 : 0;
+          return {
+            instrument: p.instrument,
+            optionType: p.optionType,
+            strike: p.strike,
+            transactionType: p.transactionType,
+            entryLTP: p.entryLTP,
+            ltpAtTime: ltp,
+            change,
+            changePct,
+          };
+        });
+
+        // weighted avg entry/current LTP across positions
+        let totalQty = 0;
+        let entryWSum = 0;
+        let currentWSum = 0;
+        spec.positions.forEach(p => {
+          const qty = p.totalQty || p.lotSize;
+          totalQty += qty;
+          entryWSum += p.entryLTP * qty;
+          currentWSum += p.currentLTP * qty;
+        });
+        const entryLTP = totalQty > 0 ? entryWSum / totalQty : 0;
+        const currentLTP = totalQty > 0 ? currentWSum / totalQty : 0;
+
+        return { label: spec.label, color: spec.color, entryLTP, currentLTP, pnl, posLTPs };
+      });
+
+      // Spot rows
+      const spotRows: { label: string; color: string; price: number }[] = [];
+      let spotColorIdx = 0;
+      spotSeriesRef.current.forEach((series, _key) => {
+        const toggle = seriesToggle.find(t => t.kind === 'spot' && t.idx === spotColorIdx);
+        const label = toggle?.label ?? _key;
+        const color = toggle?.color ?? SPOT_COLORS[spotColorIdx % SPOT_COLORS.length];
+        // get value from param.seriesData
+        const seriesValue = param.seriesData?.get(series);
+        const price = seriesValue?.value ?? seriesValue?.close ?? 0;
+        spotRows.push({ label, color, price });
+        spotColorIdx++;
+      });
+
+      setTooltip({ visible: true, x, y, time: timeLabel, mtmRows, spotRows });
+    };
+
+    chart.subscribeCrosshairMove(handler);
+    return () => { chart.unsubscribeCrosshairMove(handler); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seriesToggle]);
 
   // ── Toggle series visibility ──────────────────────────────────────────────
   const toggleSeries = useCallback((t: SeriesToggle) => {
@@ -860,6 +1002,88 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
       <div style={{ flex: 1, minHeight: 0, width: '100%' }}>
         <div ref={containerRef} style={{ width: '100%', height: '100%' }} />
       </div>
+
+      {/* Floating crosshair tooltip */}
+      {tooltip.visible && tooltip.mtmRows.length > 0 && (() => {
+        const TIP_W = 220;
+        const OFFSET = 16;
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        let left = tooltip.x + OFFSET;
+        let top = tooltip.y + OFFSET;
+        if (left + TIP_W > vw - 8) left = tooltip.x - TIP_W - OFFSET;
+        if (top + 180 > vh - 8) top = tooltip.y - 180 - OFFSET;
+
+        return (
+          <div style={{
+            position: 'fixed',
+            left,
+            top,
+            width: TIP_W,
+            zIndex: 9999,
+            pointerEvents: 'none',
+            background: isDark ? 'rgba(15,17,23,0.97)' : 'rgba(255,255,255,0.97)',
+            border: `1px solid ${isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)'}`,
+            borderRadius: 10,
+            boxShadow: '0 8px 32px rgba(0,0,0,0.45)',
+            backdropFilter: 'blur(8px)',
+            fontSize: 12,
+            color: isDark ? '#e5e7eb' : '#111827',
+            overflow: 'hidden',
+          }}>
+            {/* Header — time */}
+            <div style={{
+              padding: '6px 12px 5px',
+              borderBottom: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}`,
+              fontWeight: 700,
+              fontSize: 12,
+              letterSpacing: '0.03em',
+              color: isDark ? '#9ca3af' : '#6b7280',
+            }}>
+              {tooltip.time}
+            </div>
+
+            {/* MTM P&L rows */}
+            <div style={{ padding: '7px 12px 5px' }}>
+              <div style={{ fontWeight: 700, fontSize: 10, letterSpacing: '0.06em', color: isDark ? '#4b5563' : '#9ca3af', marginBottom: 5, textTransform: 'uppercase' }}>
+                MTM P&amp;L
+              </div>
+              {tooltip.mtmRows.map((row, i) => (
+                <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: row.color, flexShrink: 0, display: 'inline-block' }} />
+                    <span style={{ fontWeight: 600, fontSize: 12, color: row.color, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 110 }}>{row.label}</span>
+                  </div>
+                  <span style={{ fontSize: 14, fontWeight: 700, color: row.pnl >= 0 ? '#22c55e' : '#ef4444' }}>
+                    {row.pnl >= 0 ? '+' : ''}₹{row.pnl.toFixed(0)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* Spot rows */}
+            {tooltip.spotRows.length > 0 && (
+              <div style={{
+                padding: '6px 12px 8px',
+                borderTop: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}`,
+              }}>
+                <div style={{ fontWeight: 700, fontSize: 10, letterSpacing: '0.06em', color: isDark ? '#4b5563' : '#9ca3af', marginBottom: 5, textTransform: 'uppercase' }}>
+                  Spot Price
+                </div>
+                {tooltip.spotRows.map((row, i) => (
+                  <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      <span style={{ width: 8, height: 3, borderRadius: 2, background: row.color, flexShrink: 0, display: 'inline-block' }} />
+                      <span style={{ color: row.color, fontWeight: 600, fontSize: 12 }}>{row.label}</span>
+                    </div>
+                    <span style={{ fontWeight: 700, fontSize: 13 }}>{row.price > 0 ? `₹${row.price.toFixed(2)}` : '—'}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
