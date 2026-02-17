@@ -92,7 +92,7 @@ const SPOT_KEY_MAP: Record<string, string> = {
   SENSEX: 'BSE_INDEX|SENSEX',
 };
 
-const SPOT_COLORS = ['#facc15', '#fb923c', '#a3e635', '#f0abfc', '#67e8f9'];
+const SPOT_COLORS = ['#e2e8f0', '#fb923c', '#818cf8', '#34d399', '#f472b6'];
 
 // Per-strategy MTM line colors (distinct from spot colors)
 const STRATEGY_COLORS = ['#3b82f6', '#a855f7', '#06b6d4', '#f97316', '#10b981', '#f43f5e'];
