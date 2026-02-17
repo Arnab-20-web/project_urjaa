@@ -1,5 +1,5 @@
 @echo off
-title Optionlogy Launcher
+title AlphaHedge Launcher
 
 :: Change to the script directory
 cd /d "%~dp0"
@@ -7,7 +7,7 @@ cd /d "%~dp0"
 :: Start the configuration server
 echo.
 echo ╔════════════════════════════════════════════════╗
-echo ║         OPTIONLOGY - Starting...              ║
+echo ║          AlphaHedge - Starting...             ║
 echo ╚════════════════════════════════════════════════╝
 echo.
 
