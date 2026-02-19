@@ -23,7 +23,8 @@ export default function SubscriptionSettingsModal({
   currentComponentKeys,
   componentName
 }: SubscriptionSettingsModalProps) {
-  const { subscribedInstrumentKeys, wsRefCount } = useMarketDataStore();
+  const subscribedInstrumentKeys = useMarketDataStore((state) => state.subscribedInstrumentKeys);
+  const wsRefCount = 1; // single connection per component now
   const [componentSubscriptions, setComponentSubscriptions] = useState<ComponentSubscription[]>([]);
 
   useEffect(() => {
@@ -76,7 +77,6 @@ export default function SubscriptionSettingsModal({
   const findCommonKeys = (): string[] => {
     if (componentSubscriptions.length < 2) return [];
 
-    const firstSet = new Set(componentSubscriptions[0].keys);
     const secondSet = new Set(componentSubscriptions[1].keys);
 
     return componentSubscriptions[0].keys.filter(key => secondSet.has(key));

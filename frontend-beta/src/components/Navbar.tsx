@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import alphaHedgeLogo from '../assets/alpha white (2).jpg.jpeg';
-import { useAppSelector } from '../store';
-import { selectSubscribedKeys } from '../store/slices/subscriptionSlice';
+import { useMarketDataStore } from '../stores/useMarketDataStore';
 
 function isMarketOpen(): boolean {
   const now = new Date();
@@ -27,7 +26,7 @@ interface NavbarProps {
 export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxToggle, theme, onThemeToggle }: NavbarProps) {
   const [isLive, setIsLive] = useState(isMarketOpen());
   const [showSettings, setShowSettings] = useState(false);
-  const subscribedKeys = useAppSelector(selectSubscribedKeys);
+  const subscribedInstrumentKeys = useMarketDataStore((state) => state.subscribedInstrumentKeys);
 
   useEffect(() => {
     const checkMarketStatus = () => setIsLive(isMarketOpen());
@@ -52,14 +51,9 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
   }, [showSettings]);
 
   // Calculate subscription stats
-  const totalKeys = Object.keys(subscribedKeys).length;
-  const keysWithMultipleSubscribers = Object.entries(subscribedKeys).filter(
-    ([_, record]) => record.refCount > 1
-  ).length;
-  const totalSubscribers = Object.values(subscribedKeys).reduce(
-    (sum, record) => sum + record.refCount,
-    0
-  );
+  const totalKeys = subscribedInstrumentKeys.length;
+  const keysWithMultipleSubscribers = 0; // no longer tracked
+  const totalSubscribers = totalKeys;
 
   const navbarBg = theme === 'light' ? '#ffffff' : '#1a1a1a';
   const borderColor = theme === 'light' ? 'rgba(0, 0, 0, 0.08)' : 'rgba(255, 255, 255, 0.08)';
@@ -597,7 +591,7 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
             <div style={{ fontSize: '12px', fontWeight: '600', color: subtleTextColor, marginBottom: '0.75rem' }}>
               Subscribed Instrument Keys
             </div>
-            {Object.entries(subscribedKeys).length === 0 ? (
+            {subscribedInstrumentKeys.length === 0 ? (
               <div style={{
                 textAlign: 'center',
                 padding: '2rem',
@@ -608,49 +602,25 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                {Object.entries(subscribedKeys).map(([key, record]) => (
+                {subscribedInstrumentKeys.map((key) => (
                   <div
                     key={key}
                     style={{
                       background: theme === 'light' ? 'rgba(0, 0, 0, 0.03)' : 'rgba(255, 255, 255, 0.03)',
-                      border: record.refCount > 1
-                        ? '1px solid rgba(251, 191, 36, 0.3)'
-                        : theme === 'light' ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.08)',
+                      border: theme === 'light' ? '1px solid rgba(0, 0, 0, 0.08)' : '1px solid rgba(255, 255, 255, 0.08)',
                       borderRadius: '6px',
-                      padding: '0.75rem',
+                      padding: '0.5rem 0.75rem',
                       fontSize: '11px'
                     }}
                   >
-                    <div style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      marginBottom: '0.5rem'
+                    <code style={{
+                      color: textColor,
+                      fontFamily: 'monospace',
+                      fontSize: '11px',
+                      wordBreak: 'break-all'
                     }}>
-                      <code style={{
-                        color: textColor,
-                        fontFamily: 'monospace',
-                        fontSize: '11px',
-                        wordBreak: 'break-all'
-                      }}>
-                        {key}
-                      </code>
-                      <span style={{
-                        background: record.refCount > 1 ? 'rgba(251, 191, 36, 0.2)' : 'rgba(10, 132, 255, 0.2)',
-                        color: record.refCount > 1 ? '#fbbf24' : '#0a84ff',
-                        padding: '2px 8px',
-                        borderRadius: '12px',
-                        fontSize: '10px',
-                        fontWeight: '600',
-                        marginLeft: '8px',
-                        whiteSpace: 'nowrap'
-                      }}>
-                        ×{record.refCount}
-                      </span>
-                    </div>
-                    <div style={{ color: '#6b7280', fontSize: '10px' }}>
-                      Subscribers: {record.subscriberIds.join(', ')}
-                    </div>
+                      {key}
+                    </code>
                   </div>
                 ))}
               </div>

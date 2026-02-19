@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import alphaHedgeLogo from './assets/alpha round blue.png'
 import Navbar from './components/Navbar'
+import IndexTicker from './components/IndexTicker'
 import Home from './components/Home'
 import Dashboard from './components/Dashboard'
 import SpreadAnalyzer from './components/SpreadAnalyzer'
@@ -29,10 +30,10 @@ function App() {
       case 'analyzer':
         return (
           <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: theme === 'light' ? '#f8f9fa' : '#0a0a0a' }}>
-            {/* Sub-tab bar — sits right below the fixed navbar */}
+            {/* Sub-tab bar — sits right below the fixed navbar + ticker */}
             <div style={{
               position: 'fixed',
-              top: '50px',
+              top: '80px',
               left: 0,
               right: 0,
               zIndex: 999,
@@ -75,7 +76,7 @@ function App() {
                 )
               })}
             </div>
-            {/* Tab content — sub-components have paddingTop:50px for navbar; add 40px more for sub-tab bar */}
+            {/* Tab content — sub-components have marginTop:80px for navbar+ticker; add 40px more for sub-tab bar */}
             <div style={{ flex: 1, overflow: 'hidden', paddingTop: '40px' }}>
               {analyzerTab === 'spread' && <SpreadAnalyzer theme={theme} />}
               {analyzerTab === 'ratiospread' && <RatioSpreadAnalyzer theme={theme} onNavigate={setCurrentView} />}
@@ -110,6 +111,7 @@ function App() {
         theme={theme}
         onThemeToggle={setTheme}
       />
+      <IndexTicker theme={theme} />
       {renderView()}
 
       {/* Watermark — fixed bottom-right, all views */}

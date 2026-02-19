@@ -7,6 +7,7 @@ import { api } from '../api/index';
 import DeltaPCRChartModal, { DeltaPCRChartModalRef } from './DeltaPCRChartModal';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
+import { wsManager } from '../lib/WebSocketManager';
 import type { WorkerMessage, WorkerResponse, StrikeData } from '../workers/exposureCalculator.worker';
 
 interface OIData {
@@ -166,9 +167,8 @@ export default function Dashboard({ isMcxEnabled, theme }: DashboardProps) {
   const [realtimeCallDeltaOI, setRealtimeCallDeltaOI] = useState<number>(0);
   const [realtimePutDeltaOI, setRealtimePutDeltaOI] = useState<number>(0);
 
-  // Zustand store for market data
+  // Zustand store — metadata only, tick data comes from wsManager
   const {
-    marketData,
     getInstrumentKeysForExpiry,
     setInstrumentKeysForExpiry,
   } = useMarketDataStore();
@@ -431,171 +431,98 @@ export default function Dashboard({ isMcxEnabled, theme }: DashboardProps) {
   }, [selectedExpiry, selectedInstrument, isMcxEnabled, getInstrumentKeysForExpiry, setInstrumentKeysForExpiry]);
 
   // Merge WebSocket market data and calculate real-time Delta OI
+  // Driven by wsManager wildcard subscription — no Zustand in hot path
   useEffect(() => {
-    if (isMcxEnabled) return; // Skip for MCX
-    if (!oiData || !exposureWorkerRef.current) return;
-    if (marketData.size === 0 || instrumentKeys.length === 0) {
-      console.log('⏳ Waiting for WebSocket data:', {
-        marketDataSize: marketData.size,
-        instrumentKeysLength: instrumentKeys.length,
-        hasOiData: !!oiData,
-        hasWorker: !!exposureWorkerRef.current
-      });
-      return;
-    }
+    if (isMcxEnabled || !oiData || !exposureWorkerRef.current || instrumentKeys.length === 0) return;
 
-    console.log('🔄 Processing WebSocket market data:', {
-      marketDataSize: marketData.size,
-      instrumentKeysLength: instrumentKeys.length,
-      spotLTP: spotLTP
-    });
-
-    // Build instrument map for this expiry
+    // Build instrument map for this expiry (only rebuilds when oiData/instrumentKeys change)
     const newInstrumentMap = new Map<string, { strike: number; optionType: string }>();
-
     oiData.data.oi_data.forEach((item: any) => {
       const strike = item.strike_price || item.strike;
-
-      // Find matching instrument keys for this strike
       instrumentKeys.forEach((key) => {
-        // Parse instrument key to extract strike and option type
-        // Format: NSE_FO|NIFTY24JAN25000CE or similar
         const parts = key.split('|');
         if (parts.length === 2) {
-          const symbol = parts[1];
-          // Extract strike from symbol (e.g., NIFTY24JAN25000CE -> 25000)
-          const strikeMatch = symbol.match(/(\d+)(CE|PE)$/);
-          if (strikeMatch) {
-            const keyStrike = parseInt(strikeMatch[1]);
-            const optionType = strikeMatch[2];
-
-            if (keyStrike === strike) {
-              newInstrumentMap.set(key, { strike, optionType });
-            }
+          const strikeMatch = parts[1].match(/(\d+)(CE|PE)$/);
+          if (strikeMatch && parseInt(strikeMatch[1]) === strike) {
+            newInstrumentMap.set(key, { strike, optionType: strikeMatch[2] });
           }
         }
       });
     });
-
-    console.log('🗺️ Instrument Key Mapping:', {
-      totalInstrumentKeys: instrumentKeys.length,
-      totalOIStrikes: oiData.data.oi_data.length,
-      mappedKeys: newInstrumentMap.size,
-      sampleInstrumentKeys: instrumentKeys.slice(0, 3),
-      sampleOIStrikes: oiData.data.oi_data.slice(0, 3).map((d: any) => d.strike_price || d.strike)
-    });
-
     setInstrumentMap(newInstrumentMap);
 
-    // Log sample WebSocket data to check if delta values are present
-    const sampleWSEntries = Array.from(marketData.entries()).slice(0, 3);
-    console.log('📡 Sample WebSocket Market Data:', sampleWSEntries.map(([key, data]) => ({
-      key,
-      hasData: !!data,
-      delta: data?.delta,
-      gamma: data?.gamma,
-      oi: data?.oi,
-      ltp: data?.ltp
-    })));
+    const watchedKeys = new Set(newInstrumentMap.keys());
 
-    // Prepare strike data for exposure calculation
-    const strikeDataArray: StrikeData[] = [];
+    const runWorker = () => {
+      if (!exposureWorkerRef.current) return;
+      const snap = wsManager.snapshot();
+      if (snap.size === 0) return;
 
-    oiData.data.oi_data.forEach((item: any) => {
-      const strike = item.strike_price || item.strike;
+      // Log sample data
+      const sampleWSEntries = Array.from(snap.entries()).slice(0, 3);
+      console.log('📡 Sample WebSocket Market Data:', sampleWSEntries.map(([key, data]) => ({
+        key, hasData: !!data, delta: data?.delta, gamma: data?.gamma, oi: data?.oi, ltp: data?.ltp
+      })));
 
-      let callDelta = 0;
-      let callGamma = 0;
-      let callOI = item.call_oi || 0;
-      let putDelta = 0;
-      let putGamma = 0;
-      let putOI = item.put_oi || 0;
+      const strikeDataArray: StrikeData[] = [];
+      oiData.data.oi_data.forEach((item: any) => {
+        const strike = item.strike_price || item.strike;
+        let callDelta = 0, callGamma = 0, callOI = item.call_oi || 0;
+        let putDelta = 0, putGamma = 0, putOI = item.put_oi || 0;
 
-      // Find call and put instrument keys for this strike
-      newInstrumentMap.forEach((value, key) => {
-        if (value.strike === strike) {
-          const wsData = marketData.get(key);
-          if (wsData) {
-            if (value.optionType === 'CE') {
-              callDelta = wsData.delta || 0;
-              callGamma = wsData.gamma || 0;
-              callOI = wsData.oi || callOI;
-            } else if (value.optionType === 'PE') {
-              putDelta = wsData.delta || 0;
-              putGamma = wsData.gamma || 0;
-              putOI = wsData.oi || putOI;
+        newInstrumentMap.forEach((value, key) => {
+          if (value.strike === strike) {
+            const wsData = snap.get(key);
+            if (wsData) {
+              if (value.optionType === 'CE') {
+                callDelta = wsData.delta || 0; callGamma = wsData.gamma || 0; callOI = wsData.oi || callOI;
+              } else {
+                putDelta = wsData.delta || 0; putGamma = wsData.gamma || 0; putOI = wsData.oi || putOI;
+              }
             }
           }
-        }
+        });
+        strikeDataArray.push({ strike, call_delta: callDelta, call_gamma: callGamma, call_oi: callOI, put_delta: putDelta, put_gamma: putGamma, put_oi: putOI });
       });
 
-      strikeDataArray.push({
-        strike,
-        call_delta: callDelta,
-        call_gamma: callGamma,
-        call_oi: callOI,
-        put_delta: putDelta,
-        put_gamma: putGamma,
-        put_oi: putOI,
-      });
+      if (strikeDataArray.length > 0) {
+        const strikesWithDelta = strikeDataArray.filter(s => s.call_delta !== 0 || s.put_delta !== 0);
+        console.log('📤 Sending data to exposure worker:', { strikeCount: strikeDataArray.length, strikesWithDeltaCount: strikesWithDelta.length });
+        exposureWorkerRef.current.postMessage({ type: 'calculate', data: { spotLTP: 0, strikes: strikeDataArray, lotSize: getLotSize(selectedInstrument) } });
+      }
+    };
+
+    // Subscribe to ticks for all watched keys — debounced
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      if (!debounceTimer) debounceTimer = setTimeout(() => { debounceTimer = null; runWorker(); }, 300);
     });
 
-    // Send to worker for calculation (spot price not needed for Delta OI)
-    if (strikeDataArray.length > 0) {
-      // Log sample data with delta values
-      const strikesWithDelta = strikeDataArray.filter(s => s.call_delta !== 0 || s.put_delta !== 0);
-      console.log('📤 Sending data to exposure worker:', {
-        strikeCount: strikeDataArray.length,
-        strikesWithDeltaCount: strikesWithDelta.length,
-        sampleStrike: strikeDataArray[0],
-        sampleStrikeWithDelta: strikesWithDelta[0] || 'None found',
-        marketDataSize: marketData.size,
-        instrumentMapSize: newInstrumentMap.size,
-        note: 'Spot price not required for Delta OI calculation'
-      });
+    // Run immediately with current data
+    runWorker();
 
-      const message: WorkerMessage = {
-        type: 'calculate',
-        data: {
-          spotLTP: 0, // Not needed for Delta OI calculation
-          strikes: strikeDataArray,
-          lotSize: getLotSize(selectedInstrument),
-        },
-      };
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, [oiData, instrumentKeys, isMcxEnabled, selectedInstrument]);
 
-      exposureWorkerRef.current.postMessage(message);
-    } else {
-      console.log('⚠️ Not sending to worker:', {
-        strikeDataArrayLength: strikeDataArray.length
-      });
-    }
-  }, [marketData, oiData, instrumentKeys, isMcxEnabled]);
-
-  // Extract spot LTP from market data (dynamic based on selected instrument)
+  // Extract spot LTP via wsManager subscription (no Zustand re-render on every tick)
   useEffect(() => {
-    if (isMcxEnabled || !selectedInstrument) return; // Skip for MCX
-
+    if (isMcxEnabled || !selectedInstrument) return;
     const spotIndexKey = getSpotIndexKey(selectedInstrument);
-    const spotData = marketData.get(spotIndexKey);
-
-    if (spotData && spotData.ltp > 0) {
-      console.log('📈 Spot LTP updated from WebSocket:', {
-        instrument: selectedInstrument,
-        spotIndexKey,
-        previous: spotLTP,
-        current: spotData.ltp,
-        timestamp: new Date().toLocaleTimeString()
-      });
-      setSpotLTP(spotData.ltp);
-    } else {
-      if (marketData.size > 0) {
-        console.log('⚠️ Spot data not found in market data. Available keys:',
-          Array.from(marketData.keys()).slice(0, 5),
-          'Looking for:', spotIndexKey
-        );
+    // Seed immediately from cache
+    const cached = wsManager.get(spotIndexKey);
+    if (cached && cached.ltp > 0) setSpotLTP(cached.ltp);
+    // Subscribe for live updates
+    return wsManager.subscribe(spotIndexKey, (d) => {
+      if (d.ltp > 0) {
+        console.log('📈 Spot LTP updated from WebSocket:', { instrument: selectedInstrument, spotIndexKey, current: d.ltp });
+        setSpotLTP(d.ltp);
       }
-    }
-  }, [marketData, isMcxEnabled, selectedInstrument]);
+    });
+  }, [isMcxEnabled, selectedInstrument]);
 
   // Fetch OI data and Exposure data from backend-go
   useEffect(() => {

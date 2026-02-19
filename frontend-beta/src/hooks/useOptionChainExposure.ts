@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 import type {
   StrikeData,
   CalculationInput,
@@ -8,25 +8,23 @@ import type {
 
 // Helper function to get spot index key based on instrument
 const getSpotIndexKey = (instrumentKey: string): string => {
-  // For index options, the instrument_key IS the spot index key
-  // e.g., "NSE_INDEX|Nifty 50" or "NSE_INDEX|Nifty Bank" or "BSE_INDEX|SENSEX"
   return instrumentKey;
 };
 
 // Helper function to get lot size based on instrument
 const getLotSize = (instrumentKey: string): number => {
   if (instrumentKey.includes('Nifty Bank') || instrumentKey.includes('BANKNIFTY')) {
-    return 30; // Bank Nifty lot size
+    return 30;
   } else if (instrumentKey.includes('SENSEX')) {
-    return 20; // Sensex lot size
+    return 20;
   } else if (instrumentKey.includes('Nifty 50') || instrumentKey.includes('NIFTY')) {
-    return 65; // Nifty lot size
+    return 65;
   } else if (instrumentKey.includes('FINNIFTY') || instrumentKey.includes('Nifty Fin')) {
-    return 40; // Fin Nifty lot size
+    return 40;
   } else if (instrumentKey.includes('MIDCPNIFTY') || instrumentKey.includes('NIFTY MID SELECT')) {
-    return 75; // Midcap Nifty lot size
+    return 75;
   }
-  return 50; // Default lot size
+  return 50;
 };
 
 export interface ExposureData {
@@ -48,7 +46,7 @@ export interface StrikeInstrumentMap {
 interface UseOptionChainExposureProps {
   strikeInstruments: StrikeInstrumentMap[];
   enabled: boolean;
-  instrumentKey: string; // Selected instrument key to determine lot size
+  instrumentKey: string;
 }
 
 export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentKey }: UseOptionChainExposureProps) => {
@@ -57,10 +55,6 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
   const [spotPrice, setSpotPrice] = useState<number>(0);
   const [isCalculating, setIsCalculating] = useState(false);
 
-  const marketData = useMarketDataStore((state) => state.marketData);
-  const ws = useMarketDataStore((state) => state.ws);
-
-  // Get lot size and spot index key for the selected instrument
   const lotSize = getLotSize(instrumentKey);
   const spotIndexKey = getSpotIndexKey(instrumentKey);
 
@@ -76,8 +70,6 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
     workerRef.current.onmessage = (event: MessageEvent<WorkerResponse>) => {
       if (event.data.type === 'result') {
         const results = event.data.data;
-
-        // Convert results to Map and calculate net values
         const newExposureData = new Map<number, ExposureData>();
         results.forEach((result) => {
           newExposureData.set(result.strike, {
@@ -86,10 +78,8 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
             net_gamma_exposure: result.call_gamma_exposure + result.put_gamma_exposure,
           });
         });
-
         setExposureData(newExposureData);
         setIsCalculating(false);
-
         console.log('✅ Exposure calculations updated! Total strikes:', results.length);
       }
     };
@@ -110,90 +100,77 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
     };
   }, [enabled]);
 
-  // Subscribe to spot price (dynamic based on selected instrument)
-  useEffect(() => {
-    if (!enabled || !ws || ws.readyState !== WebSocket.OPEN || !spotIndexKey) return;
-
-    console.log('📡 Subscribing to spot price (FULL mode):', spotIndexKey);
-
-    const subscribeMessage = {
-      guid: 'spot_' + Date.now(),
-      method: 'sub',
-      data: {
-        mode: 'full',
-        instrumentKeys: [spotIndexKey],
-      },
-    };
-
-    ws.send(JSON.stringify(subscribeMessage));
-
-    return () => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        const unsubscribeMessage = {
-          guid: 'spot_unsub_' + Date.now(),
-          method: 'unsub',
-          data: {
-            mode: 'full',
-            instrumentKeys: [spotIndexKey],
-          },
-        };
-        ws.send(JSON.stringify(unsubscribeMessage));
-        console.log('📴 Unsubscribed from spot price:', spotIndexKey);
-      }
-    };
-  }, [enabled, ws, spotIndexKey]);
-
-  // Monitor spot price updates (real-time tick-by-tick) - dynamic based on instrument
+  // Subscribe to spot price via wsManager (no Zustand, no raw WS)
   useEffect(() => {
     if (!enabled || !spotIndexKey) return;
-
-    const spotData = marketData.get(spotIndexKey);
-    if (spotData && spotData.ltp > 0) {
-      setSpotPrice(spotData.ltp);
-    }
-  }, [marketData, enabled, spotIndexKey]);
-
-  // Calculate exposures when market data changes (real-time tick-by-tick)
-  useEffect(() => {
-    if (!enabled || !workerRef.current || strikeInstruments.length === 0 || spotPrice === 0) {
-      return;
-    }
-
-    setIsCalculating(true);
-
-    // Build strike data from market data using actual instrument keys
-    const strikeData: StrikeData[] = strikeInstruments.map((strikeInst) => {
-      const callData = marketData.get(strikeInst.callKey);
-      const putData = marketData.get(strikeInst.putKey);
-
-      return {
-        strike: strikeInst.strike,
-        call_delta: callData?.delta || 0,
-        call_gamma: callData?.gamma || 0,
-        call_oi: callData?.oi || 0,
-        put_delta: putData?.delta || 0,
-        put_gamma: putData?.gamma || 0,
-        put_oi: putData?.oi || 0,
-      };
+    // Ensure spot key is requested on the WS
+    wsManager.requestKeys([spotIndexKey]);
+    // Subscribe for live updates
+    return wsManager.subscribe(spotIndexKey, (d) => {
+      if (d.ltp > 0) setSpotPrice(d.ltp);
     });
+  }, [enabled, spotIndexKey]);
 
-    // Count how many strikes have actual data
-    const strikesWithData = strikeData.filter(s => s.call_oi > 0 || s.put_oi > 0).length;
+  // When strikeInstruments changes, trigger recalculation using current wsManager data
+  // We use a wildcard subscription so worker runs on every tick for subscribed keys
+  useEffect(() => {
+    if (!enabled || strikeInstruments.length === 0) return;
 
-    // Send calculation request to worker
-    const input: CalculationInput = {
-      spotLTP: spotPrice,
-      strikes: strikeData,
-      lotSize: lotSize,
+    // Collect all keys we need to watch
+    const watchedKeys = new Set<string>();
+    for (const s of strikeInstruments) {
+      if (s.callKey) watchedKeys.add(s.callKey);
+      if (s.putKey) watchedKeys.add(s.putKey);
+    }
+    watchedKeys.add(spotIndexKey);
+
+    // Debounce: avoid sending to worker on every single tick
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const runCalculation = (currentSpot: number) => {
+      if (!workerRef.current || currentSpot === 0) return;
+
+      const strikeData: StrikeData[] = strikeInstruments.map((strikeInst) => {
+        const callData = wsManager.get(strikeInst.callKey);
+        const putData = wsManager.get(strikeInst.putKey);
+        return {
+          strike: strikeInst.strike,
+          call_delta: callData?.delta || 0,
+          call_gamma: callData?.gamma || 0,
+          call_oi: callData?.oi || 0,
+          put_delta: putData?.delta || 0,
+          put_gamma: putData?.gamma || 0,
+          put_oi: putData?.oi || 0,
+        };
+      });
+
+      const strikesWithData = strikeData.filter(s => s.call_oi > 0 || s.put_oi > 0).length;
+      const input: CalculationInput = { spotLTP: currentSpot, strikes: strikeData, lotSize };
+      workerRef.current.postMessage({ type: 'calculate', data: input });
+      setIsCalculating(true);
+      console.log(`🔄 Worker calculating exposures: ${strikesWithData}/${strikeInstruments.length} strikes | Spot: ₹${currentSpot.toFixed(2)} | Lot: ${lotSize}`);
     };
 
-    workerRef.current.postMessage({
-      type: 'calculate',
-      data: input,
+    // Subscribe to all watched keys — schedule a debounced recalculation on any tick
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        const spot = wsManager.get(spotIndexKey)?.ltp ?? spotPrice;
+        runCalculation(spot);
+      }, 250); // 250ms debounce — worker runs at most 4×/sec
     });
 
-    console.log(`🔄 Worker calculating exposures: ${strikesWithData}/${strikeInstruments.length} strikes with data | Spot: ₹${spotPrice.toFixed(2)} | Lot Size: ${lotSize}`);
-  }, [marketData, spotPrice, enabled, strikeInstruments, lotSize]);
+    // Run immediately with existing data
+    const currentSpot = wsManager.get(spotIndexKey)?.ltp ?? spotPrice;
+    if (currentSpot > 0) runCalculation(currentSpot);
+
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabled, strikeInstruments, spotIndexKey, lotSize]);
 
   return {
     exposureData,

@@ -5,6 +5,7 @@ import { Allotment } from 'allotment';
 import 'allotment/dist/style.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
+import { wsManager } from '../lib/WebSocketManager';
 import { useOptionChainExposure } from '../hooks/useOptionChainExposure';
 import ChartModal, { ChartModalRef } from './ChartModal';
 import * as am5 from '@amcharts/amcharts5';
@@ -1855,7 +1856,7 @@ export default function Home({ theme }: { theme: 'light' | 'dark' }) {
   const volumePieLabelRef = useRef<am5.Label | null>(null);
   const deltaPcrPieLabelRef = useRef<am5.Label | null>(null);
 
-  const { marketData, getInstrumentKeysForExpiry, setInstrumentKeysForExpiry } = useMarketDataStore();
+  const { getInstrumentKeysForExpiry, setInstrumentKeysForExpiry } = useMarketDataStore();
 
   const wsInstrumentKeys = useMemo(() => {
     if (instrumentKeys.length === 0 || !selectedInstrument) return [];
@@ -2076,11 +2077,12 @@ export default function Home({ theme }: { theme: 'light' | 'dark' }) {
   useEffect(() => {
     if (!selectedInstrument) return;
     const spotIndexKey = getSpotIndexKey(selectedInstrument);
-    const spotData = marketData.get(spotIndexKey);
-    if (spotData && spotData.ltp > 0) {
-      setSpotLTP(spotData.ltp);
-    }
-  }, [marketData, selectedInstrument]);
+    const cached = wsManager.get(spotIndexKey);
+    if (cached && cached.ltp > 0) setSpotLTP(cached.ltp);
+    return wsManager.subscribe(spotIndexKey, (d) => {
+      if (d.ltp > 0) setSpotLTP(d.ltp);
+    });
+  }, [selectedInstrument]);
 
   const strikeToKeysMap = useMemo(() => {
     const map = new Map<number, { callKey: string; putKey: string }>();
@@ -2099,64 +2101,76 @@ export default function Home({ theme }: { theme: 'light' | 'dark' }) {
     return map;
   }, [instrumentMap]);
 
-  // OPTIMIZED: Merge WebSocket market data with option chain data (Map-based for O(n) instead of O(n*m))
+  // Merge WS ticks into option chain rows via wsManager wildcard — only this component re-renders
   useEffect(() => {
-    if (allData.length === 0 || marketData.size === 0 || strikeToKeysMap.size === 0) {
-      return;
-    }
+    if (strikeToKeysMap.size === 0) return;
 
-    setAllData((currentData) => {
-      // Track which rows actually changed to avoid unnecessary updates
-      let hasChanges = false;
-
-      const updatedData = currentData.map((row) => {
-        // Fast O(1) lookup instead of O(m) search
-        const keys = strikeToKeysMap.get(row.strike);
-        if (!keys) return row;
-
-        let rowChanged = false;
-        const updatedRow = { ...row };
-
-        // Update CALL data from WebSocket if available
-        if (keys.callKey && marketData.has(keys.callKey)) {
-          const callData = marketData.get(keys.callKey)!;
-          if (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi) {
-            rowChanged = true;
-            updatedRow.call_ltp = callData.ltp;
-            updatedRow.call_delta = callData.delta;
-            updatedRow.call_gamma = callData.gamma;
-            updatedRow.call_theta = callData.theta;
-            updatedRow.call_vega = callData.vega;
-            updatedRow.call_iv = callData.iv;
-            updatedRow.call_oi = callData.oi;
-            updatedRow.call_volume = callData.vtt ? parseInt(callData.vtt, 10) : updatedRow.call_volume;
-          }
-        }
-
-        // Update PUT data from WebSocket if available
-        if (keys.putKey && marketData.has(keys.putKey)) {
-          const putData = marketData.get(keys.putKey)!;
-          if (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi) {
-            rowChanged = true;
-            updatedRow.put_ltp = putData.ltp;
-            updatedRow.put_delta = putData.delta;
-            updatedRow.put_gamma = putData.gamma;
-            updatedRow.put_theta = putData.theta;
-            updatedRow.put_vega = putData.vega;
-            updatedRow.put_iv = putData.iv;
-            updatedRow.put_oi = putData.oi;
-            updatedRow.put_volume = putData.vtt ? parseInt(putData.vtt, 10) : updatedRow.put_volume;
-          }
-        }
-
-        if (rowChanged) hasChanges = true;
-        return rowChanged ? updatedRow : row; // Return original row object if unchanged
-      });
-
-      // Only trigger re-render if something actually changed
-      return hasChanges ? updatedData : currentData;
+    const watchedKeys = new Set<string>();
+    strikeToKeysMap.forEach(({ callKey, putKey }) => {
+      if (callKey) watchedKeys.add(callKey);
+      if (putKey) watchedKeys.add(putKey);
     });
-  }, [marketData, strikeToKeysMap, allData.length]);
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const dirty = new Set<string>();
+
+    const flush = () => {
+      debounceTimer = null;
+      const changed = new Set(dirty);
+      dirty.clear();
+      setAllData((currentData) => {
+        let hasChanges = false;
+        const updatedData = currentData.map((row) => {
+          const keys = strikeToKeysMap.get(row.strike);
+          if (!keys) return row;
+          const callDirty = keys.callKey && changed.has(keys.callKey);
+          const putDirty = keys.putKey && changed.has(keys.putKey);
+          if (!callDirty && !putDirty) return row;
+          let rowChanged = false;
+          const updatedRow = { ...row };
+          if (callDirty) {
+            const callData = wsManager.get(keys.callKey);
+            if (callData && (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi)) {
+              rowChanged = true;
+              updatedRow.call_ltp = callData.ltp; updatedRow.call_delta = callData.delta;
+              updatedRow.call_gamma = callData.gamma; updatedRow.call_theta = callData.theta;
+              updatedRow.call_vega = callData.vega; updatedRow.call_iv = callData.iv;
+              updatedRow.call_oi = callData.oi;
+              updatedRow.call_volume = callData.vtt ? parseInt(callData.vtt, 10) : updatedRow.call_volume;
+            }
+          }
+          if (putDirty) {
+            const putData = wsManager.get(keys.putKey);
+            if (putData && (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi)) {
+              rowChanged = true;
+              updatedRow.put_ltp = putData.ltp; updatedRow.put_delta = putData.delta;
+              updatedRow.put_gamma = putData.gamma; updatedRow.put_theta = putData.theta;
+              updatedRow.put_vega = putData.vega; updatedRow.put_iv = putData.iv;
+              updatedRow.put_oi = putData.oi;
+              updatedRow.put_volume = putData.vtt ? parseInt(putData.vtt, 10) : updatedRow.put_volume;
+            }
+          }
+          if (rowChanged) hasChanges = true;
+          return rowChanged ? updatedRow : row;
+        });
+        return hasChanges ? updatedData : currentData;
+      });
+    };
+
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      dirty.add(key);
+      if (!debounceTimer) debounceTimer = setTimeout(flush, 50);
+    });
+
+    flush(); // seed from current snapshot
+
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strikeToKeysMap]);
 
   // Filter data based on ATM strike and strike range
   useEffect(() => {
@@ -3119,8 +3133,8 @@ export default function Home({ theme }: { theme: 'light' | 'dark' }) {
     <div style={{
       padding: 0,
       margin: 0,
-      height: 'calc(100vh - 50px)',
-      marginTop: '50px',
+      height: 'calc(100vh - 80px)',
+      marginTop: '80px',
       background: theme === 'light' ? '#f8f9fa' : '#0a0a0a',
       overflow: 'hidden'
     }}>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, forwardRef, useImperativeHandle } from 'react';
 import { createPortal } from 'react-dom';
 import { createChart, LineData, LineSeries, BaselineSeries } from 'lightweight-charts';
-import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 
 export interface DynamicSeriesData {
   data: LineData[];
@@ -1398,16 +1398,14 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
       }
     };
 
-    // Subscribe to Zustand store
-    const unsubscribe = useMarketDataStore.subscribe((state) => {
-      const { marketData } = state;
-
+    // Subscribe to wsManager — fires only when a watched key receives a tick
+    const unsubscribe = wsManager.subscribeAll(() => {
       // Collect live LTPs for our instruments
       const liveLTPs = new Map<string, number>();
       let hasAnyChange = false;
 
       positionsMetadata.forEach(pos => {
-        const data = marketData.get(pos.instrumentKey);
+        const data = wsManager.get(pos.instrumentKey);
         if (data && data.ltp > 0) {
           liveLTPs.set(pos.instrumentKey, data.ltp);
           if (prevLTPsRef.get(pos.instrumentKey) !== data.ltp) {
@@ -1533,7 +1531,7 @@ const ChartModal = forwardRef<ChartModalRef, ChartModalProps>(({ onClose, onLoad
 
       // Update spot index series from market data (spot keys not in liveLTPs since those are option keys)
       spotSeriesRefs.current.forEach((series, spotKey) => {
-        const spotData = state.marketData.get(spotKey);
+        const spotData = wsManager.get(spotKey);
         if (!spotData || spotData.ltp <= 0) return;
         const lastTime = getLastSeriesTimestamp(series, 0);
         const hasGap = minuteTimestamp > lastTime;

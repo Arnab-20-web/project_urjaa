@@ -135,7 +135,7 @@ export default function MTMAnalyzerPage({ theme = 'dark' }: MTMAnalyzerPageProps
       flexDirection: 'column',
       height: '100vh',
       background: bgColor,
-      paddingTop: '50px',
+      paddingTop: '80px',
     }}>
       {/* Token Modal */}
       {showTokenModal && (

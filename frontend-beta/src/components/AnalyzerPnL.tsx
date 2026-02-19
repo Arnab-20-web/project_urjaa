@@ -13,7 +13,7 @@ import {
   CandlestickSeries,
   createSeriesMarkers,
 } from 'lightweight-charts';
-import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 
 // ── Tooltip Types ──────────────────────────────────────────────────────────────
 
@@ -243,6 +243,18 @@ function istMinuteSec(): number {
   return Math.floor((nowSec + IST_OFFSET_SEC) / 60) * 60 - IST_OFFSET_SEC;
 }
 
+/** Market close (15:30 IST) as UTC Unix seconds for today's IST date. */
+function marketCloseSec(): number {
+  const istDate = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+  const closeUTC = new Date(Date.UTC(istDate.getFullYear(), istDate.getMonth(), istDate.getDate(), 15, 30, 0) - 330 * 60 * 1000);
+  return Math.floor(closeUTC.getTime() / 1000);
+}
+
+/** Returns true if current IST time is within market hours (9:15–15:30). */
+function isMarketOpen(): boolean {
+  return istMinuteSec() < marketCloseSec();
+}
+
 // ── Component ─────────────────────────────────────────────────────────────────
 
 export default function AnalyzerPnL({ positions, allStrategies, strategyId, strategyName, exitEvent: _exitEvent, theme = 'dark' }: AnalyzerPnLProps) {
@@ -290,6 +302,17 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
   const [isLoading, setIsLoading] = useState(false);
   const chartModeRef = useRef(chartMode);
   chartModeRef.current = chartMode;
+
+  // ── Strategy Chart tab ────────────────────────────────────────────────────
+  const [chartTab, setChartTab] = useState<'pnl' | 'strategy'>('pnl');
+  const chartTabRef = useRef(chartTab);
+  chartTabRef.current = chartTab;
+  // instrumentKey → line series (one per leg)
+  const strategyLegSeriesRef = useRef<Map<string, ISeriesApi<'Line'>>>(new Map());
+  // spot line for strategy tab
+  const strategySpotSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  // instrumentKey → LineData[] for live append
+  const strategyLegDataRef = useRef<Map<string, LineData[]>>(new Map());
 
   // ── Tooltip state ─────────────────────────────────────────────────────────
   const [tooltip, setTooltip] = useState<TooltipState>({
@@ -390,6 +413,150 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
     totalMtmDataRef.current = [];
     seriesSpecsRef.current = [];
   }, []);
+
+  // ── Clear strategy chart series ───────────────────────────────────────────
+  const clearStrategyChart = useCallback(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    strategyLegSeriesRef.current.forEach(s => { try { chart.removeSeries(s); } catch {} });
+    strategyLegSeriesRef.current.clear();
+    if (strategySpotSeriesRef.current) {
+      try { chart.removeSeries(strategySpotSeriesRef.current); } catch {}
+      strategySpotSeriesRef.current = null;
+    }
+    strategyLegDataRef.current.clear();
+  }, []);
+
+  // ── Build strategy chart ──────────────────────────────────────────────────
+  const buildStrategyChart = useCallback(async () => {
+    const pos = positionsRef.current;
+    const chart = chartRef.current;
+    if (pos.length === 0 || !chart) return;
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+    setIsLoading(true);
+    clearStrategyChart();
+
+    try {
+      const todayEnd = new Date(); todayEnd.setHours(23, 59, 59, 999);
+      const from = todayEnd.getTime();
+      const earliestEntry = Math.min(...pos.map(p => p.entryDateTime));
+      const untilMs = earliestEntry;
+      const startSec = ist915ForDate(earliestEntry);
+
+      // Unique option leg keys
+      const legKeys = [...new Set(pos.map(p => p.instrumentKey))];
+
+      // Spot key (first instrument found in SPOT_KEY_MAP)
+      const instrName = pos[0]?.instrument;
+      const spotKey = instrName ? SPOT_KEY_MAP[instrName] : undefined;
+      const allFetchKeys = spotKey ? [...legKeys, spotKey] : legKeys;
+
+      const results = await Promise.all(
+        allFetchKeys.map(k => fetchCandlesForKey(k, from, untilMs).then(r => ({ key: k, candles: r.candles })))
+      );
+      const candlesMap = new Map<string, any[]>();
+      results.forEach(({ key, candles }) => candlesMap.set(key, candles));
+
+      const stratScaleMargins = { top: 0.45, bottom: 0.02 };
+      const spotScaleMargins = { top: 0.02, bottom: 0.60 };
+
+      // ── Build single combined line: Σ(BUY ltp×lots) − Σ(SELL ltp×lots) ───
+      // Collect all unique minute timestamps across all legs (from earliest entry onward)
+      const earliestEntryMinSec = msToMinuteSec(earliestEntry);
+      const allTimeSecs = new Set<number>();
+      pos.forEach(p => {
+        const candles = candlesMap.get(p.instrumentKey);
+        if (!candles) return;
+        candles.forEach((c: any[]) => {
+          const sec = Math.floor(c[0] / 1000);
+          if (sec >= earliestEntryMinSec) allTimeSecs.add(sec);
+        });
+      });
+
+      // Build a price map per leg: timeSec → close price (carry forward)
+      const legPriceAtTime = (instrumentKey: string, timeSec: number): number => {
+        const candles = candlesMap.get(instrumentKey);
+        if (!candles) return 0;
+        const sorted = candles.slice().sort((a: any[], b: any[]) => a[0] - b[0]);
+        let best = 0;
+        for (const c of sorted) {
+          const sec = Math.floor(c[0] / 1000);
+          if (sec <= timeSec) best = c[4];
+          else break;
+        }
+        return best;
+      };
+
+      const sortedSecs = Array.from(allTimeSecs).sort((a, b) => a - b);
+      const combinedData: LineData[] = sortedSecs.map(sec => {
+        let value = 0;
+        pos.forEach(p => {
+          const entryMinSec = msToMinuteSec(p.entryDateTime);
+          if (sec < entryMinSec) return; // leg not yet entered
+          const ltp = legPriceAtTime(p.instrumentKey, sec);
+          if (ltp === 0) return;
+          if (p.transactionType === 'BUY') {
+            value += ltp * p.lotSize;
+          } else {
+            value -= ltp * p.lotSize;
+          }
+        });
+        return { time: sec as Time, value };
+      }).filter(d => d.value !== 0);
+
+      if (combinedData.length > 0) {
+        const combinedSeries = chart.addSeries(LineSeries, {
+          color: '#3b82f6',
+          lineWidth: 2,
+          title: 'Strategy',
+          priceScaleId: 'right',
+          lastValueVisible: true,
+          priceLineVisible: true,
+          crosshairMarkerVisible: true,
+        });
+        combinedSeries.setData(combinedData);
+        combinedSeries.priceScale().applyOptions({ scaleMargins: stratScaleMargins });
+        // Store under a fixed key so live updates can find it
+        strategyLegSeriesRef.current.set('__combined__', combinedSeries);
+        strategyLegDataRef.current.set('__combined__', combinedData);
+      }
+
+      // ── Spot series (upper half) ───────────────────────────────────────────
+      if (spotKey) {
+        const spotCandles = candlesMap.get(spotKey);
+        if (spotCandles && spotCandles.length > 0) {
+          const spotData = spotCandlesToLine(spotCandles, startSec);
+          const spotSeries = chart.addSeries(LineSeries, {
+            color: SPOT_COLORS[0],
+            lineWidth: 1,
+            title: instrName ? `${instrName} Spot` : 'Spot',
+            priceScaleId: 'spot_strat',
+            lastValueVisible: true,
+            priceLineVisible: false,
+            crosshairMarkerVisible: true,
+          });
+          spotSeries.setData(spotData);
+          spotSeries.priceScale().applyOptions({ scaleMargins: spotScaleMargins });
+          strategySpotSeriesRef.current = spotSeries;
+        }
+      }
+
+      // Set visible range
+      const entryStartSec = msToMinuteSec(earliestEntry) - 300;
+      const entryIstDate = new Date(new Date(earliestEntry).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+      const marketCloseUTC = new Date(Date.UTC(entryIstDate.getFullYear(), entryIstDate.getMonth(), entryIstDate.getDate(), 15, 30, 0) - 330 * 60 * 1000);
+      const mktCloseSec = Math.floor(marketCloseUTC.getTime() / 1000);
+      const toSec = Math.min(istMinuteSec() + 300, mktCloseSec);
+      chart.timeScale().setVisibleRange({ from: entryStartSec as Time, to: toSec as Time });
+
+    } catch (e) {
+      console.error('AnalyzerPnL strategy chart error:', e);
+    } finally {
+      setIsLoading(false);
+      isFetchingRef.current = false;
+    }
+  }, [clearStrategyChart]);
 
   // ── Fetch & build ────────────────────────────────────────────────────────────
   const fetchAndBuild = useCallback(async () => {
@@ -555,11 +722,18 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
       totalSeriesRef.current = null; // grand total is now in strategySeriesRef (last entry if multiStrategy)
       totalMtmDataRef.current = [];
 
-      // Set visible range: entry - 5min → now + 5min (so chart opens zoomed into actual trades)
+      // Set visible range: entry - 5min → 15:30 IST (market close), capped at now
       const entryStartSec = msToMinuteSec(earliestEntry) - 300; // 5 min before first entry
+
+      // Market close = 15:30 IST of the entry date, as UTC Unix seconds
+      const entryIstDate = new Date(new Date(earliestEntry).toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+      const marketCloseUTC = new Date(Date.UTC(entryIstDate.getFullYear(), entryIstDate.getMonth(), entryIstDate.getDate(), 15, 30, 0) - 330 * 60 * 1000);
+      const marketCloseSec = Math.floor(marketCloseUTC.getTime() / 1000);
+      const toSec = Math.min(istMinuteSec() + 300, marketCloseSec);
+
       chart.timeScale().setVisibleRange({
         from: entryStartSec as Time,
-        to: (istMinuteSec() + 300) as Time,
+        to: toSec as Time,
       });
 
       // ── Spot line series (overlay, no axis) ───────────────────────────────
@@ -728,12 +902,19 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
     setSeriesToggle(prev => prev.map(s => s === t ? { ...s, visible: nextVisible } : s));
   }, []);
 
+  const buildStrategyRef = useRef(buildStrategyChart);
+  useEffect(() => { buildStrategyRef.current = buildStrategyChart; }, [buildStrategyChart]);
+
   // ── Auto-load when positions first arrive ────────────────────────────────────
   useEffect(() => {
     if (positions.length === 0) return;
     if (chartLoadedRef.current) return;
     chartLoadedRef.current = true;
-    setTimeout(() => fetchRef.current(), 100);
+    if (chartTabRef.current === 'strategy') {
+      setTimeout(() => buildStrategyRef.current(), 100);
+    } else {
+      setTimeout(() => fetchRef.current(), 100);
+    }
   }, [positions.length]);
 
   // ── Reset on strategy tab change ─────────────────────────────────────────────
@@ -745,60 +926,119 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
     if (positions.length === 0) return;
     if (chartLoadedRef.current) return;
     chartLoadedRef.current = true;
-    setTimeout(() => fetchRef.current(), 100);
+    if (chartTabRef.current === 'strategy') {
+      setTimeout(() => buildStrategyRef.current(), 100);
+    } else {
+      setTimeout(() => fetchRef.current(), 100);
+    }
   }, [strategyId, positions.length]);
 
-  // ── Reload on mode change ────────────────────────────────────────────────────
+  // ── Reload on mode change (P&L tab only) ─────────────────────────────────────
   useEffect(() => {
     if (!chartLoadedRef.current) return;
+    if (chartTabRef.current === 'strategy') return;
     fetchRef.current();
   }, [chartMode]);
 
-  // ── Reload when strategies are added/removed ──────────────────────────────────
+  // ── Reload when strategies are added/removed (P&L tab only) ──────────────────
   const allStrategiesCount = allStrategies?.length ?? 0;
   const allStrategiesPositionsCount = allStrategies?.reduce((n, s) => n + s.positions.length, 0) ?? 0;
   useEffect(() => {
     if (!chartLoadedRef.current) return;
+    if (chartTabRef.current === 'strategy') return;
     fetchRef.current();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allStrategiesCount, allStrategiesPositionsCount]);
 
   // ── Real-time WebSocket updates (rAF-buffered for 60fps smooth rendering) ───
   useEffect(() => {
-    // Buffer latest computed values — flushed once per animation frame
+    // P&L tab buffers
     const pendingMtm = new Map<number, { point: LineData; candleOpen: number }>();
     const pendingSpot = new Map<string, number>();
+    // Strategy tab buffers
+    const pendingStratLeg = new Map<string, LineData>(); // instrumentKey → point
+    let pendingStratSpotLtp: number | null = null;
     let rafId: number | null = null;
 
     const flush = () => {
       rafId = null;
       const minuteSec = istMinuteSec();
 
-      pendingMtm.forEach(({ point, candleOpen }, idx) => {
-        const series = strategySeriesRef.current[idx];
-        if (series) (series as any).update(point);
-        const cSeries = candleSeriesRef.current[idx];
-        if (cSeries) {
-          const close = point.value as number;
-          cSeries.update({
-            time: minuteSec as Time,
-            open: candleOpen,
-            high: Math.max(candleOpen, close),
-            low: Math.min(candleOpen, close),
-            close,
-          });
+      if (chartTabRef.current === 'strategy') {
+        // Flush strategy leg updates
+        pendingStratLeg.forEach((point, key) => {
+          const series = strategyLegSeriesRef.current.get(key);
+          if (series) series.update(point);
+        });
+        pendingStratLeg.clear();
+        // Flush strategy spot update
+        if (pendingStratSpotLtp !== null && strategySpotSeriesRef.current) {
+          strategySpotSeriesRef.current.update({ time: minuteSec as Time, value: pendingStratSpotLtp });
+          pendingStratSpotLtp = null;
         }
-      });
-      pendingMtm.clear();
-
-      pendingSpot.forEach((ltp, spotKey) => {
-        const series = spotSeriesRef.current.get(spotKey);
-        if (series) series.update({ time: minuteSec as Time, value: ltp });
-      });
-      pendingSpot.clear();
+      } else {
+        pendingMtm.forEach(({ point, candleOpen }, idx) => {
+          const series = strategySeriesRef.current[idx];
+          if (series) (series as any).update(point);
+          const cSeries = candleSeriesRef.current[idx];
+          if (cSeries) {
+            const close = point.value as number;
+            cSeries.update({
+              time: minuteSec as Time,
+              open: candleOpen,
+              high: Math.max(candleOpen, close),
+              low: Math.min(candleOpen, close),
+              close,
+            });
+          }
+        });
+        pendingMtm.clear();
+        pendingSpot.forEach((ltp, sk) => {
+          const series = spotSeriesRef.current.get(sk);
+          if (series) series.update({ time: minuteSec as Time, value: ltp });
+        });
+        pendingSpot.clear();
+      }
     };
 
-    const unsubscribe = useMarketDataStore.subscribe(state => {
+    const unsubscribe = wsManager.subscribeAll(() => {
+      if (chartTabRef.current === 'strategy') {
+        // ── Strategy Chart live updates ──────────────────────────────────
+        if (!isMarketOpen()) return;
+        const minuteSec = istMinuteSec();
+        const pos = positionsRef.current;
+        let hasChange = false;
+        pos.forEach(p => {
+          const d = wsManager.get(p.instrumentKey);
+          if (d && d.ltp && prevLTPsRef.current.get(p.instrumentKey) !== d.ltp) hasChange = true;
+        });
+        if (!hasChange) return;
+        // Compute combined value: Σ(BUY ltp×lots) − Σ(SELL ltp×lots)
+        let combinedValue = 0;
+        let allHaveLtp = true;
+        pos.forEach(p => {
+          const d = wsManager.get(p.instrumentKey);
+          if (!d || !d.ltp) { allHaveLtp = false; return; }
+          prevLTPsRef.current.set(p.instrumentKey, d.ltp);
+          if (p.transactionType === 'BUY') combinedValue += d.ltp * p.lotSize;
+          else combinedValue -= d.ltp * p.lotSize;
+        });
+        if (allHaveLtp && combinedValue !== 0) {
+          const point: LineData = { time: minuteSec as Time, value: combinedValue };
+          pendingStratLeg.set('__combined__', point);
+        }
+        // Spot
+        const instrName = pos[0]?.instrument;
+        const sKey = instrName ? SPOT_KEY_MAP[instrName] : undefined;
+        if (sKey) {
+          const sd = wsManager.get(sKey);
+          if (sd && sd.ltp > 0) pendingStratSpotLtp = sd.ltp;
+        }
+        if (rafId === null) rafId = requestAnimationFrame(flush);
+        return;
+      }
+
+      // ── P&L Chart live updates (existing) ────────────────────────────────
       const specs = seriesSpecsRef.current;
       if (specs.length === 0 || strategySeriesRef.current.length === 0) return;
 
@@ -806,7 +1046,7 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
       let hasChange = false;
       specs.forEach(spec => {
         spec.positions.forEach(p => {
-          const d = state.marketData.get(p.instrumentKey);
+          const d = wsManager.get(p.instrumentKey);
           if (d && d.ltp > 0) {
             liveLTPs.set(p.instrumentKey, d.ltp);
             if (prevLTPsRef.current.get(p.instrumentKey) !== d.ltp) hasChange = true;
@@ -814,6 +1054,8 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
         });
       });
       if (!hasChange || liveLTPs.size === 0) return;
+      // Stop pushing live data points after market close (15:30 IST)
+      if (!isMarketOpen()) return;
       liveLTPs.forEach((ltp, key) => prevLTPsRef.current.set(key, ltp));
 
       const minuteSec = istMinuteSec();
@@ -843,7 +1085,7 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
       });
 
       spotSeriesRef.current.forEach((_, spotKey) => {
-        const d = state.marketData.get(spotKey);
+        const d = wsManager.get(spotKey);
         if (d && d.ltp > 0) pendingSpot.set(spotKey, d.ltp);
       });
 
@@ -912,68 +1154,150 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
   }, []);
 
   // ── JSX ──────────────────────────────────────────────────────────────────────
-  const subtle = isDark ? '#9ca3af' : '#6b7280';
-  const bg = isDark ? '#1f2937' : '#f3f4f6';
-  const border = isDark ? '#374151' : '#e5e7eb';
+  const subtle = isDark ? '#6b7280' : '#9ca3af';
+  const headerBg = isDark ? '#0f1117' : '#ffffff';
+  const headerBorder = isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.08)';
+  const pillBg = isDark ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.04)';
+  const pillBorder = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.1)';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%' }}>
-      {/* Toolbar */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', padding: '0.5rem', flexShrink: 0 }}>
+      {/* ── Professional chart header ── */}
+      <div style={{
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        padding: '0 12px', height: '38px', flexShrink: 0,
+        background: headerBg,
+        borderBottom: `1px solid ${headerBorder}`,
+        gap: '8px',
+      }}>
         {positions.length === 0 ? (
-          <div style={{ fontSize: '12px', color: subtle, textAlign: 'center', width: '100%' }}>
-            Add positions to view P&amp;L chart
-          </div>
+          <span style={{ fontSize: '12px', color: subtle }}>Add positions to view chart</span>
         ) : (
           <>
-            {/* Mode toggle */}
-            <div style={{ display: 'flex', gap: '4px', background: bg, padding: '4px', borderRadius: '6px', border: `1px solid ${border}` }}>
-              {(['live', 'history'] as const).map(m => (
-                <button key={m} onClick={() => setChartMode(m)} style={{
-                  padding: '6px 12px', borderRadius: '4px', fontSize: '11px',
-                  fontWeight: chartMode === m ? '600' : '500', cursor: 'pointer', transition: 'all 0.2s',
-                  background: chartMode === m ? 'rgba(59,130,246,0.2)' : 'transparent',
-                  border: chartMode === m ? '1px solid rgba(59,130,246,0.4)' : '1px solid transparent',
-                  color: chartMode === m ? '#3b82f6' : subtle,
-                }}>
-                  {m === 'live' ? 'Live' : 'History'}
-                </button>
-              ))}
-            </div>
-
-            {/* Chart type toggle: Baseline ↔ Candlestick */}
-            <div style={{ display: 'flex', gap: '4px', background: bg, padding: '4px', borderRadius: '6px', border: `1px solid ${border}` }}>
-              {([['baseline', '📈 Line'], ['candle', '🕯 Candle']] as const).map(([mode, label]) => (
-                <button key={mode} onClick={() => {
-                  const next = mode;
-                  setMtmViewMode(next);
-                  mtmViewModeRef.current = next;
-                  const toCandle = next === 'candle';
-                  strategySeriesRef.current.forEach(s => { try { s.applyOptions({ visible: !toCandle }); } catch {} });
-                  candleSeriesRef.current.forEach(s => { try { s.applyOptions({ visible: toCandle }); } catch {} });
+            {/* Left: chart type tabs */}
+            <div style={{ display: 'flex', alignItems: 'center', height: '100%', gap: '0' }}>
+              {([['pnl', 'P&L'], ['strategy', 'Strategy']] as const).map(([tab, label]) => (
+                <button key={tab} onClick={() => {
+                  if (chartTabRef.current === tab) return;
+                  setChartTab(tab);
+                  chartTabRef.current = tab;
+                  if (tab === 'strategy') {
+                    clearSeries(); clearStrategyChart(); buildStrategyChart();
+                  } else {
+                    clearStrategyChart(); chartLoadedRef.current = false; fetchAndBuild();
+                  }
                 }} style={{
-                  padding: '6px 10px', borderRadius: '4px', fontSize: '11px',
-                  fontWeight: mtmViewMode === mode ? '600' : '500', cursor: 'pointer', transition: 'all 0.2s',
-                  background: mtmViewMode === mode ? 'rgba(59,130,246,0.2)' : 'transparent',
-                  border: mtmViewMode === mode ? '1px solid rgba(59,130,246,0.4)' : '1px solid transparent',
-                  color: mtmViewMode === mode ? '#3b82f6' : subtle,
+                  position: 'relative', height: '100%', padding: '0 14px',
+                  fontSize: '12px', fontWeight: chartTab === tab ? '600' : '400',
+                  color: chartTab === tab ? (isDark ? '#f1f5f9' : '#111827') : subtle,
+                  background: 'transparent', border: 'none',
+                  borderBottom: chartTab === tab ? '2px solid #3b82f6' : '2px solid transparent',
+                  cursor: 'pointer', transition: 'color 0.15s, border-color 0.15s',
+                  whiteSpace: 'nowrap',
                 }}>
                   {label}
                 </button>
               ))}
             </div>
 
-            {/* Reload button */}
-            <button onClick={() => { chartLoadedRef.current = false; fetchRef.current(); }} disabled={isLoading} style={{
-              padding: '6px 14px', background: 'rgba(59,130,246,0.15)', border: '1px solid rgba(59,130,246,0.3)',
-              borderRadius: '6px', color: '#3b82f6', fontSize: '12px', fontWeight: '600',
-              cursor: isLoading ? 'wait' : 'pointer',
-            }}>
-              {isLoading ? 'Loading…' : `P&L Chart (${chartMode === 'live' ? 'Live' : 'History'})`}
-            </button>
+            {/* Divider */}
+            <div style={{ width: '1px', height: '18px', background: headerBorder, flexShrink: 0 }} />
 
-            {/* Series visibility toggles */}
-            {seriesToggle.length > 0 && (
+            {/* Center: mode + view toggles (P&L tab only) */}
+            {chartTab === 'pnl' && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {/* Live / History pill */}
+                <div style={{
+                  display: 'flex', alignItems: 'center',
+                  background: pillBg, border: `1px solid ${pillBorder}`,
+                  borderRadius: '6px', padding: '2px', gap: '2px',
+                }}>
+                  {(['live', 'history'] as const).map(m => (
+                    <button key={m} onClick={() => setChartMode(m)} style={{
+                      padding: '3px 10px', borderRadius: '4px', fontSize: '11px',
+                      fontWeight: '500', cursor: 'pointer', transition: 'all 0.15s',
+                      background: chartMode === m ? (isDark ? '#1e293b' : '#ffffff') : 'transparent',
+                      border: chartMode === m ? `1px solid ${isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)'}` : '1px solid transparent',
+                      color: chartMode === m ? (isDark ? '#e2e8f0' : '#111827') : subtle,
+                      boxShadow: chartMode === m ? '0 1px 3px rgba(0,0,0,0.2)' : 'none',
+                    }}>
+                      {m === 'live' ? 'Live' : 'History'}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Line / Candle pill */}
+                <div style={{
+                  display: 'flex', alignItems: 'center',
+                  background: pillBg, border: `1px solid ${pillBorder}`,
+                  borderRadius: '6px', padding: '2px', gap: '2px',
+                }}>
+                  {([['baseline', 'Line'], ['candle', 'Candle']] as const).map(([mode, lbl]) => (
+                    <button key={mode} onClick={() => {
+                      setMtmViewMode(mode); mtmViewModeRef.current = mode;
+                      const toCandle = mode === 'candle';
+                      strategySeriesRef.current.forEach(s => { try { s.applyOptions({ visible: !toCandle }); } catch {} });
+                      candleSeriesRef.current.forEach(s => { try { s.applyOptions({ visible: toCandle }); } catch {} });
+                    }} style={{
+                      padding: '3px 10px', borderRadius: '4px', fontSize: '11px',
+                      fontWeight: '500', cursor: 'pointer', transition: 'all 0.15s',
+                      background: mtmViewMode === mode ? (isDark ? '#1e293b' : '#ffffff') : 'transparent',
+                      border: mtmViewMode === mode ? `1px solid ${isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)'}` : '1px solid transparent',
+                      color: mtmViewMode === mode ? (isDark ? '#e2e8f0' : '#111827') : subtle,
+                      boxShadow: mtmViewMode === mode ? '0 1px 3px rgba(0,0,0,0.2)' : 'none',
+                    }}>
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Spacer */}
+            <div style={{ flex: 1 }} />
+
+            {/* Right: series toggles + refresh */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              {/* Series visibility chips — P&L tab only */}
+              {chartTab === 'pnl' && seriesToggle.map((t, i) => (
+                <button key={i} onClick={() => toggleSeries(t)} style={{
+                  display: 'flex', alignItems: 'center', gap: '4px',
+                  padding: '3px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: '500',
+                  cursor: 'pointer', transition: 'all 0.15s',
+                  background: t.visible ? `${t.color}18` : 'transparent',
+                  border: `1px solid ${t.visible ? t.color + '60' : pillBorder}`,
+                  color: t.visible ? t.color : subtle,
+                  opacity: t.visible ? 1 : 0.5,
+                }}>
+                  <span style={{
+                    width: '7px', height: '7px', borderRadius: '50%', flexShrink: 0,
+                    background: t.visible ? t.color : 'transparent',
+                    border: `1.5px solid ${t.color}`,
+                  }} />
+                  {t.label}
+                </button>
+              ))}
+
+              {/* Refresh button */}
+              <button onClick={() => {
+                if (chartTabRef.current === 'strategy') { buildStrategyChart(); }
+                else { chartLoadedRef.current = false; fetchRef.current(); }
+              }} disabled={isLoading} title="Reload chart" style={{
+                display: 'flex', alignItems: 'center', justifyContent: 'center',
+                width: '28px', height: '28px', borderRadius: '6px', cursor: isLoading ? 'wait' : 'pointer',
+                background: pillBg, border: `1px solid ${pillBorder}`,
+                color: isLoading ? subtle : (isDark ? '#94a3b8' : '#475569'),
+                transition: 'all 0.15s', flexShrink: 0,
+              }}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"
+                  style={{ animation: isLoading ? 'spin 0.8s linear infinite' : 'none' }}>
+                  <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                </svg>
+              </button>
+            </div>
+
+            {/* Series visibility toggles — P&L tab only (legacy block removed, now inline above) */}
+            {chartTab === 'pnl' && seriesToggle.length > 0 && false && (
               <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
                 {seriesToggle.map((t, i) => (
                   <button key={i} onClick={() => toggleSeries(t)} style={{

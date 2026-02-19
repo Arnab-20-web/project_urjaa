@@ -4,6 +4,7 @@ import '@glideapps/glide-data-grid/dist/index.css';
 import ChartModal, { ChartModalRef } from './ChartModal';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
+import { wsManager } from '../lib/WebSocketManager';
 import type { WorkerMessage, WorkerResponse, StrikeData } from '../workers/exposureCalculator.worker';
 import { LineData, LineSeries } from 'lightweight-charts';
 
@@ -267,9 +268,8 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
   // Map structure: { expiry -> { strike -> { call_ltp, call_iv, put_ltp, put_iv } } }
   const [expiryDataMap, setExpiryDataMap] = useState<Map<string, Map<number, any>>>(new Map());
 
-  // Zustand store for market data
+  // Zustand store — metadata only, tick data via wsManager
   const {
-    marketData,
     getInstrumentKeysForExpiry,
     setInstrumentKeysForExpiry,
   } = useMarketDataStore();
@@ -1038,140 +1038,117 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
     return map;
   }, [instrumentMap]);
 
+  // Subscribe to spot key — live updates via wsManager, no Zustand re-render
   useEffect(() => {
-    if (data.length === 0 || !selectedInstrument) {
-      console.log('SpreadAnalyzer - WebSocket merge skipped: data.length =', data.length, 'selectedInstrument =', selectedInstrument);
-      return;
-    }
-
-    // Extract spot LTP from WebSocket data based on selected instrument
+    if (!selectedInstrument) return;
     const spotIndexKey = getSpotIndexKey(selectedInstrument);
-    const spotData = marketData.get(spotIndexKey);
-    if (spotData && spotData.ltp > 0) {
-      setSpotLTP(spotData.ltp);
-      console.log('SpreadAnalyzer - Spot LTP updated:', spotData.ltp, 'for', spotIndexKey);
-    }
-
-    // Only proceed with data updates if we have WebSocket data
-    if (marketData.size === 0 || strikeToKeysMap.size === 0) {
-      console.log('SpreadAnalyzer - WebSocket merge skipped: marketData.size =', marketData.size, 'strikeToKeysMap.size =', strikeToKeysMap.size);
-      return;
-    }
-
-    console.log('SpreadAnalyzer - WebSocket merge running. marketData.size =', marketData.size, 'strikeToKeysMap.size =', strikeToKeysMap.size, 'data.length =', data.length);
-
-    let updatedCallsCount = 0;
-    let updatedPutsCount = 0;
-
-    // Build expiry data map for calendar view (data organized by expiry and strike)
-    const newExpiryDataMap = new Map<string, Map<number, any>>();
-
-    // Group instruments by expiry
-    instrumentMap.forEach((instrumentInfo, instrumentKey) => {
-      const { expiry, strike, optionType } = instrumentInfo;
-
-      if (!newExpiryDataMap.has(expiry)) {
-        newExpiryDataMap.set(expiry, new Map());
-      }
-
-      const strikeMap = newExpiryDataMap.get(expiry)!;
-
-      if (!strikeMap.has(strike)) {
-        strikeMap.set(strike, {
-          call_ltp: 0,
-          call_iv: 0,
-          put_ltp: 0,
-          put_iv: 0,
-        });
-      }
-
-      const strikeData = strikeMap.get(strike)!;
-      const marketDataForInstrument = marketData.get(instrumentKey);
-
-      if (marketDataForInstrument) {
-        if (optionType === 'CE') {
-          strikeData.call_ltp = marketDataForInstrument.ltp;
-          strikeData.call_iv = marketDataForInstrument.iv;
-        } else if (optionType === 'PE') {
-          strikeData.put_ltp = marketDataForInstrument.ltp;
-          strikeData.put_iv = marketDataForInstrument.iv;
-        }
+    const cached = wsManager.get(spotIndexKey);
+    if (cached && cached.ltp > 0) setSpotLTP(cached.ltp);
+    return wsManager.subscribe(spotIndexKey, (d) => {
+      if (d.ltp > 0) {
+        setSpotLTP(d.ltp);
+        console.log('SpreadAnalyzer - Spot LTP updated:', d.ltp, 'for', spotIndexKey);
       }
     });
+  }, [selectedInstrument]);
 
-    setExpiryDataMap(newExpiryDataMap);
+  // Merge WS ticks into row data + rebuild calendar expiry map via wsManager wildcard
+  useEffect(() => {
+    if (strikeToKeysMap.size === 0 && instrumentMap.size === 0) return;
 
-    // OPTIMIZED: Use Map-based O(1) lookups instead of O(n*m) search
-    setData((currentData) => {
-      let hasChanges = false;
+    const watchedKeys = new Set<string>();
+    strikeToKeysMap.forEach(({ callKey, putKey }) => {
+      if (callKey) watchedKeys.add(callKey);
+      if (putKey) watchedKeys.add(putKey);
+    });
+    instrumentMap.forEach((_, k) => watchedKeys.add(k));
 
-      const updatedData = currentData.map((row) => {
-        // Fast O(1) lookup instead of O(m) search through instrumentMap
-        const keys = strikeToKeysMap.get(row.strike_price);
-        if (!keys) return row;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const dirty = new Set<string>();
 
-        let rowChanged = false;
-        const updatedRow = { ...row };
+    const flush = () => {
+      debounceTimer = null;
+      const changed = new Set(dirty);
+      dirty.clear();
 
-        // Update CALL data from WebSocket if available
-        if (keys.callKey && marketData.has(keys.callKey)) {
-          const callData = marketData.get(keys.callKey)!;
-          if (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi) {
-            rowChanged = true;
-            updatedCallsCount++;
-            updatedRow.call_ltp = callData.ltp;
-            updatedRow.call_delta = callData.delta;
-            updatedRow.call_gamma = callData.gamma;
-            updatedRow.call_theta = callData.theta;
-            updatedRow.call_vega = callData.vega;
-            updatedRow.call_iv = callData.iv;
-            updatedRow.call_oi = callData.oi;
-          }
+      // Rebuild expiry data map for calendar view
+      const newExpiryDataMap = new Map<string, Map<number, any>>();
+      instrumentMap.forEach((instrumentInfo, instrumentKey) => {
+        const { expiry, strike, optionType } = instrumentInfo;
+        if (!newExpiryDataMap.has(expiry)) newExpiryDataMap.set(expiry, new Map());
+        const strikeMap = newExpiryDataMap.get(expiry)!;
+        if (!strikeMap.has(strike)) strikeMap.set(strike, { call_ltp: 0, call_iv: 0, put_ltp: 0, put_iv: 0 });
+        const strikeData = strikeMap.get(strike)!;
+        const md = wsManager.get(instrumentKey);
+        if (md) {
+          if (optionType === 'CE') { strikeData.call_ltp = md.ltp; strikeData.call_iv = md.iv; }
+          else if (optionType === 'PE') { strikeData.put_ltp = md.ltp; strikeData.put_iv = md.iv; }
         }
-
-        // Update PUT data from WebSocket if available
-        if (keys.putKey && marketData.has(keys.putKey)) {
-          const putData = marketData.get(keys.putKey)!;
-          if (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi) {
-            rowChanged = true;
-            updatedPutsCount++;
-            updatedRow.put_ltp = putData.ltp;
-            updatedRow.put_delta = putData.delta;
-            updatedRow.put_gamma = putData.gamma;
-            updatedRow.put_theta = putData.theta;
-            updatedRow.put_vega = putData.vega;
-            updatedRow.put_iv = putData.iv;
-            updatedRow.put_oi = putData.oi;
-          }
-        }
-
-        if (rowChanged) {
-          // Recalculate straddle values
-          updatedRow.straddle = updatedRow.call_ltp + updatedRow.put_ltp;
-          updatedRow.straddle_chg = updatedRow.straddle - updatedRow.closing_straddle;
-          updatedRow.straddle_chg_percent = updatedRow.closing_straddle !== 0
-            ? (updatedRow.straddle_chg / updatedRow.closing_straddle) * 100
-            : 0;
-
-          // Recalculate net Greeks
-          updatedRow.net_delta = updatedRow.call_delta + updatedRow.put_delta;
-          updatedRow.net_gamma = updatedRow.call_gamma + updatedRow.put_gamma;
-          updatedRow.net_theta = updatedRow.call_theta + updatedRow.put_theta;
-          updatedRow.net_vega = updatedRow.call_vega + updatedRow.put_vega;
-
-          hasChanges = true;
-        }
-
-        return rowChanged ? updatedRow : row; // Return original row object if unchanged
       });
+      setExpiryDataMap(newExpiryDataMap);
 
-      // Only trigger re-render if something actually changed
-      if (hasChanges) {
-        console.log('SpreadAnalyzer - WebSocket merge: Updated', updatedCallsCount, 'calls and', updatedPutsCount, 'puts');
-      }
-      return hasChanges ? updatedData : currentData;
+      // Merge row data
+      let updatedCallsCount = 0, updatedPutsCount = 0;
+      setData((currentData) => {
+        let hasChanges = false;
+        const updatedData = currentData.map((row) => {
+          const keys = strikeToKeysMap.get(row.strike_price);
+          if (!keys) return row;
+          const callDirty = keys.callKey && changed.has(keys.callKey);
+          const putDirty = keys.putKey && changed.has(keys.putKey);
+          if (!callDirty && !putDirty) return row;
+          let rowChanged = false;
+          const updatedRow = { ...row };
+          if (callDirty) {
+            const callData = wsManager.get(keys.callKey);
+            if (callData && (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi)) {
+              rowChanged = true; updatedCallsCount++;
+              updatedRow.call_ltp = callData.ltp; updatedRow.call_delta = callData.delta;
+              updatedRow.call_gamma = callData.gamma; updatedRow.call_theta = callData.theta;
+              updatedRow.call_vega = callData.vega; updatedRow.call_iv = callData.iv; updatedRow.call_oi = callData.oi;
+            }
+          }
+          if (putDirty) {
+            const putData = wsManager.get(keys.putKey);
+            if (putData && (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi)) {
+              rowChanged = true; updatedPutsCount++;
+              updatedRow.put_ltp = putData.ltp; updatedRow.put_delta = putData.delta;
+              updatedRow.put_gamma = putData.gamma; updatedRow.put_theta = putData.theta;
+              updatedRow.put_vega = putData.vega; updatedRow.put_iv = putData.iv; updatedRow.put_oi = putData.oi;
+            }
+          }
+          if (rowChanged) {
+            updatedRow.straddle = updatedRow.call_ltp + updatedRow.put_ltp;
+            updatedRow.straddle_chg = updatedRow.straddle - updatedRow.closing_straddle;
+            updatedRow.straddle_chg_percent = updatedRow.closing_straddle !== 0
+              ? (updatedRow.straddle_chg / updatedRow.closing_straddle) * 100 : 0;
+            updatedRow.net_delta = updatedRow.call_delta + updatedRow.put_delta;
+            updatedRow.net_gamma = updatedRow.call_gamma + updatedRow.put_gamma;
+            updatedRow.net_theta = updatedRow.call_theta + updatedRow.put_theta;
+            updatedRow.net_vega = updatedRow.call_vega + updatedRow.put_vega;
+            hasChanges = true;
+          }
+          return rowChanged ? updatedRow : row;
+        });
+        if (hasChanges) console.log('SpreadAnalyzer - Updated', updatedCallsCount, 'calls,', updatedPutsCount, 'puts');
+        return hasChanges ? updatedData : currentData;
+      });
+    };
+
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      dirty.add(key);
+      if (!debounceTimer) debounceTimer = setTimeout(flush, 50);
     });
-  }, [marketData, strikeToKeysMap, data.length]);
+
+    flush(); // seed from snapshot
+
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strikeToKeysMap, instrumentMap]);
 
   // Calculate exposure values AFTER WebSocket data is merged
   useEffect(() => {
@@ -2694,8 +2671,8 @@ export default function SpreadAnalyzer({ theme = 'dark' }: SpreadAnalyzerProps =
   return (
     <div style={{
       padding: '0',
-      height: 'calc(100vh - 50px)',
-      marginTop: '50px',
+      height: 'calc(100vh - 80px)',
+      marginTop: '80px',
       background: bgColor,
       display: 'flex',
       flexDirection: 'column',

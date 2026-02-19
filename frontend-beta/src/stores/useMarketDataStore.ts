@@ -1,36 +1,19 @@
-import { create } from 'zustand';
+/**
+ * useMarketDataStore — Zustand store for WS metadata only.
+ *
+ * Live tick data (LTP, greeks, OI, etc.) is no longer stored here.
+ * Use wsManager.get(key) or useMarketData(key) / useMarketDataMap(keys) for that.
+ *
+ * What remains:
+ *  - isConnected  (still useful for UI indicators — driven by wsManager listener)
+ *  - subscribedInstrumentKeys  (displayed in Navbar / settings)
+ *  - instrumentKeysByExpiry  (lookup cache so OptionChain doesn't re-fetch)
+ *  - currentExpiry
+ *  - WS URL cache helpers
+ */
 
-// Market data from WebSocket for a single instrument
-interface InstrumentMarketData {
-  ltp: number;
-  ltt: string;
-  ltq: string;
-  cp: number;
-  delta: number;
-  gamma: number;
-  theta: number;
-  vega: number;
-  rho: number;
-  iv: number;
-  oi: number;
-  atp: number;
-  vtt: string;
-  bidAskQuote: Array<{
-    bidQ: string;
-    bidP: number;
-    askQ: string;
-    askP: number;
-  }>;
-  ohlc: Array<{
-    interval: string;
-    open: number;
-    high: number;
-    low: number;
-    close: number;
-    vol: string;
-    ts: string;
-  }>;
-}
+import { create } from 'zustand';
+import { wsManager } from '../lib/WebSocketManager';
 
 // Helper functions for WebSocket URL caching
 const WS_URL_CACHE_KEY = 'upstox_ws_url_cache';
@@ -41,8 +24,6 @@ const getCachedWsUrl = (): string | null => {
     if (!cached) return null;
 
     const { url, timestamp } = JSON.parse(cached);
-
-    // Check if cached URL is from today
     const cachedDate = new Date(timestamp);
     const today = new Date();
 
@@ -51,91 +32,77 @@ const getCachedWsUrl = (): string | null => {
       cachedDate.getMonth() === today.getMonth() &&
       cachedDate.getFullYear() === today.getFullYear()
     ) {
-      console.log('Using cached WebSocket URL from', cachedDate.toLocaleString());
       return url;
     }
 
-    // Cache is from a different day, clear it
     localStorage.removeItem(WS_URL_CACHE_KEY);
     return null;
-  } catch (error) {
-    console.error('Error reading WebSocket URL cache:', error);
+  } catch {
     return null;
   }
 };
 
 const setCachedWsUrl = (url: string): void => {
   try {
-    const cacheData = {
-      url,
-      timestamp: Date.now(),
-    };
-    localStorage.setItem(WS_URL_CACHE_KEY, JSON.stringify(cacheData));
-    console.log('Cached WebSocket URL for the day');
-  } catch (error) {
-    console.error('Error caching WebSocket URL:', error);
-  }
+    localStorage.setItem(WS_URL_CACHE_KEY, JSON.stringify({ url, timestamp: Date.now() }));
+  } catch { /* ignore */ }
 };
 
-// Store structure
+// ─── Store interface ────────────────────────────────────────────────────────
+
 interface MarketDataStore {
-  // WebSocket connection instance
-  ws: WebSocket | null;
   isConnected: boolean;
 
-  // Market data by instrument key (e.g., "NSE_FO|45450")
-  marketData: Map<string, InstrumentMarketData>;
+  // Displayed in Navbar / settings — union of all subscribed keys
+  subscribedInstrumentKeys: string[];
 
   // Instrument keys cached by expiry (e.g., "2024-01-31" -> ["NSE_FO|45450", ...])
   instrumentKeysByExpiry: Map<string, string[]>;
 
-  // Currently subscribed expiry
+  // Currently selected expiry
   currentExpiry: string | null;
 
   // Actions
-  setWebSocket: (ws: WebSocket | null) => void;
   setConnected: (connected: boolean) => void;
-  updateMarketData: (instrumentKey: string, data: InstrumentMarketData) => void;
+  setSubscribedInstrumentKeys: (keys: string[]) => void;
   setInstrumentKeysForExpiry: (expiry: string, keys: string[]) => void;
   getInstrumentKeysForExpiry: (expiry: string) => string[] | undefined;
   setCurrentExpiry: (expiry: string | null) => void;
-  clearMarketData: () => void;
+
+  // WS URL helpers (kept for any legacy call sites)
   getCachedWsUrl: () => string | null;
   setCachedWsUrl: (url: string) => void;
 }
 
-export const useMarketDataStore = create<MarketDataStore>((set, get) => ({
-  ws: null,
-  isConnected: false,
-  marketData: new Map(),
-  instrumentKeysByExpiry: new Map(),
-  currentExpiry: null,
+// ─── Store ──────────────────────────────────────────────────────────────────
 
-  setWebSocket: (ws) => set({ ws }),
+export const useMarketDataStore = create<MarketDataStore>((set, get) => {
+  // Keep isConnected in sync with wsManager (outside React's reconciler)
+  wsManager.onConnectionChange((connected) => {
+    set({ isConnected: connected });
+  });
 
-  setConnected: (connected) => set({ isConnected: connected }),
+  return {
+    isConnected: wsManager.isConnected,
+    subscribedInstrumentKeys: [],
+    instrumentKeysByExpiry: new Map(),
+    currentExpiry: null,
 
-  updateMarketData: (instrumentKey, data) => {
-    const currentData = new Map(get().marketData);
-    currentData.set(instrumentKey, data);
-    set({ marketData: currentData });
-  },
+    setConnected: (connected) => set({ isConnected: connected }),
 
-  setInstrumentKeysForExpiry: (expiry, keys) => {
-    const currentKeys = new Map(get().instrumentKeysByExpiry);
-    currentKeys.set(expiry, keys);
-    set({ instrumentKeysByExpiry: currentKeys });
-  },
+    setSubscribedInstrumentKeys: (keys) => set({ subscribedInstrumentKeys: keys }),
 
-  getInstrumentKeysForExpiry: (expiry) => {
-    return get().instrumentKeysByExpiry.get(expiry);
-  },
+    setInstrumentKeysForExpiry: (expiry, keys) => {
+      const currentKeys = new Map(get().instrumentKeysByExpiry);
+      currentKeys.set(expiry, keys);
+      set({ instrumentKeysByExpiry: currentKeys });
+    },
 
-  setCurrentExpiry: (expiry) => set({ currentExpiry: expiry }),
+    getInstrumentKeysForExpiry: (expiry) => get().instrumentKeysByExpiry.get(expiry),
 
-  clearMarketData: () => set({ marketData: new Map() }),
+    setCurrentExpiry: (expiry) => set({ currentExpiry: expiry }),
 
-  getCachedWsUrl: () => getCachedWsUrl(),
-
-  setCachedWsUrl: (url) => setCachedWsUrl(url),
-}));
+    getCachedWsUrl: () => getCachedWsUrl(),
+    setCachedWsUrl: (url) => setCachedWsUrl(url),
+  };
+});

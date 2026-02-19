@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useMemo, memo, useRef } from 'react';
 import DataEditor, { GridColumn, GridCell, GridCellKind, Item } from '@glideapps/glide-data-grid';
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
 import { useOptionChainExposure } from '../hooks/useOptionChainExposure';
 import ChartModal, { ChartModalRef } from './ChartModal';
@@ -380,9 +381,8 @@ export default function OptionChain({ theme = 'dark' }: { theme?: 'light' | 'dar
   const strikeBg = theme === 'light' ? 'rgba(59, 130, 246, 0.1)' : 'rgba(59, 130, 246, 0.15)';
   const defaultTextForDraw = theme === 'light' ? '#1a1a1a' : '#ffffff';
 
-  // Zustand store
+  // Zustand store (metadata only — tick data comes from wsManager)
   const {
-    marketData,
     getInstrumentKeysForExpiry,
     setInstrumentKeysForExpiry,
   } = useMarketDataStore();
@@ -509,16 +509,18 @@ export default function OptionChain({ theme = 'dark' }: { theme?: 'light' | 'dar
     }
   }, [selectedExpiry, selectedInstrument, isConnected]);
 
-  // Extract spot LTP from WebSocket based on selected instrument (real-time tick-by-tick)
+  // Extract spot LTP from wsManager (real-time tick-by-tick, no Zustand re-render)
   useEffect(() => {
     if (!selectedInstrument) return;
-
     const spotIndexKey = getSpotIndexKey(selectedInstrument);
-    const spotData = marketData.get(spotIndexKey);
-    if (spotData && spotData.ltp > 0) {
-      setSpotLTP(spotData.ltp);
-    }
-  }, [marketData, selectedInstrument]);
+    // Seed from cached data immediately
+    const cached = wsManager.get(spotIndexKey);
+    if (cached && cached.ltp > 0) setSpotLTP(cached.ltp);
+    // Subscribe for live updates
+    return wsManager.subscribe(spotIndexKey, (d) => {
+      if (d.ltp > 0) setSpotLTP(d.ltp);
+    });
+  }, [selectedInstrument]);
 
   // OPTIMIZED: Create reverse lookup map from strike to instrument keys (only rebuild when instrumentMap changes)
   const strikeToKeysMap = useMemo(() => {
@@ -538,64 +540,93 @@ export default function OptionChain({ theme = 'dark' }: { theme?: 'light' | 'dar
     return map;
   }, [instrumentMap]);
 
-  // OPTIMIZED: Merge WebSocket market data with option chain data (Map-based for O(n) instead of O(n*m))
+  // Merge WebSocket ticks into option chain rows via wsManager wildcard subscription.
+  // Only this component re-renders (not the whole app) and only when a watched key fires.
   useEffect(() => {
-    if (data.length === 0 || marketData.size === 0 || strikeToKeysMap.size === 0) {
-      return;
-    }
+    if (strikeToKeysMap.size === 0) return;
 
-    setData((currentData) => {
-      // Track which rows actually changed to avoid unnecessary updates
-      let hasChanges = false;
-
-      const updatedData = currentData.map((row) => {
-        // Fast O(1) lookup instead of O(m) search
-        const keys = strikeToKeysMap.get(row.strike);
-        if (!keys) return row;
-
-        let rowChanged = false;
-        const updatedRow = { ...row };
-
-        // Update CALL data from WebSocket if available
-        if (keys.callKey && marketData.has(keys.callKey)) {
-          const callData = marketData.get(keys.callKey)!;
-          if (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi) {
-            rowChanged = true;
-            updatedRow.call_ltp = callData.ltp;
-            updatedRow.call_delta = callData.delta;
-            updatedRow.call_gamma = callData.gamma;
-            updatedRow.call_theta = callData.theta;
-            updatedRow.call_vega = callData.vega;
-            updatedRow.call_iv = callData.iv;
-            updatedRow.call_oi = callData.oi;
-            updatedRow.call_volume = callData.vtt ? parseInt(callData.vtt, 10) : updatedRow.call_volume;
-          }
-        }
-
-        // Update PUT data from WebSocket if available
-        if (keys.putKey && marketData.has(keys.putKey)) {
-          const putData = marketData.get(keys.putKey)!;
-          if (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi) {
-            rowChanged = true;
-            updatedRow.put_ltp = putData.ltp;
-            updatedRow.put_delta = putData.delta;
-            updatedRow.put_gamma = putData.gamma;
-            updatedRow.put_theta = putData.theta;
-            updatedRow.put_vega = putData.vega;
-            updatedRow.put_iv = putData.iv;
-            updatedRow.put_oi = putData.oi;
-            updatedRow.put_volume = putData.vtt ? parseInt(putData.vtt, 10) : updatedRow.put_volume;
-          }
-        }
-
-        if (rowChanged) hasChanges = true;
-        return rowChanged ? updatedRow : row; // Return original row object if unchanged
-      });
-
-      // Only trigger re-render if something actually changed
-      return hasChanges ? updatedData : currentData;
+    // Build set of all keys this chain cares about for fast membership test
+    const watchedKeys = new Set<string>();
+    strikeToKeysMap.forEach(({ callKey, putKey }) => {
+      if (callKey) watchedKeys.add(callKey);
+      if (putKey) watchedKeys.add(putKey);
     });
-  }, [marketData, strikeToKeysMap, data.length]);
+
+    // Debounce: collect all ticks that arrive within 50ms and apply in one setState
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const dirty = new Set<string>(); // keys that received a tick since last flush
+
+    const flush = () => {
+      debounceTimer = null;
+      const changed = new Set(dirty);
+      dirty.clear();
+
+      setData((currentData) => {
+        let hasChanges = false;
+        const updatedData = currentData.map((row) => {
+          const keys = strikeToKeysMap.get(row.strike);
+          if (!keys) return row;
+
+          // Only process this row if one of its keys got a tick
+          const callDirty = keys.callKey && changed.has(keys.callKey);
+          const putDirty = keys.putKey && changed.has(keys.putKey);
+          if (!callDirty && !putDirty) return row;
+
+          let rowChanged = false;
+          const updatedRow = { ...row };
+
+          if (callDirty) {
+            const callData = wsManager.get(keys.callKey);
+            if (callData && (updatedRow.call_ltp !== callData.ltp || updatedRow.call_oi !== callData.oi)) {
+              rowChanged = true;
+              updatedRow.call_ltp = callData.ltp;
+              updatedRow.call_delta = callData.delta;
+              updatedRow.call_gamma = callData.gamma;
+              updatedRow.call_theta = callData.theta;
+              updatedRow.call_vega = callData.vega;
+              updatedRow.call_iv = callData.iv;
+              updatedRow.call_oi = callData.oi;
+              updatedRow.call_volume = callData.vtt ? parseInt(callData.vtt, 10) : updatedRow.call_volume;
+            }
+          }
+
+          if (putDirty) {
+            const putData = wsManager.get(keys.putKey);
+            if (putData && (updatedRow.put_ltp !== putData.ltp || updatedRow.put_oi !== putData.oi)) {
+              rowChanged = true;
+              updatedRow.put_ltp = putData.ltp;
+              updatedRow.put_delta = putData.delta;
+              updatedRow.put_gamma = putData.gamma;
+              updatedRow.put_theta = putData.theta;
+              updatedRow.put_vega = putData.vega;
+              updatedRow.put_iv = putData.iv;
+              updatedRow.put_oi = putData.oi;
+              updatedRow.put_volume = putData.vtt ? parseInt(putData.vtt, 10) : updatedRow.put_volume;
+            }
+          }
+
+          if (rowChanged) hasChanges = true;
+          return rowChanged ? updatedRow : row;
+        });
+        return hasChanges ? updatedData : currentData;
+      });
+    };
+
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      dirty.add(key);
+      if (!debounceTimer) debounceTimer = setTimeout(flush, 50);
+    });
+
+    // Seed from current snapshot on mount / instrument change
+    flush();
+
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strikeToKeysMap]);
 
   // OPTIMIZED: Merge Web Worker exposure calculations with option chain data (only update changed rows)
   useEffect(() => {
@@ -1731,8 +1762,8 @@ export default function OptionChain({ theme = 'dark' }: { theme?: 'light' | 'dar
   return (
     <div style={{
       padding: '0',
-      height: 'calc(100vh - 50px)',
-      marginTop: '50px',
+      height: 'calc(100vh - 80px)',
+      marginTop: '80px',
       background: bgColor,
       display: 'flex',
       flexDirection: 'column',

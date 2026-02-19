@@ -720,8 +720,8 @@ export default function ExposureAnalyzer({ theme }: ExposureAnalyzerProps) {
   return (
     <div style={{
       padding: '0',
-      minHeight: 'calc(150vh - 50px)',
-      marginTop: '50px',
+      minHeight: 'calc(150vh - 80px)',
+      marginTop: '80px',
       background: bgColor,
       display: 'flex',
       flexDirection: 'column',

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { createChart, LineData, LineSeries } from 'lightweight-charts';
-import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 
 interface Position {
   id: string;
@@ -624,7 +624,7 @@ export default function MTMChartInline({ positions, theme = 'dark' }: MTMChartIn
     console.log('🚀 Setting up real-time WebSocket subscription for', positionsRef.current.length, 'positions');
 
     // Initialize with current market data immediately
-    const { marketData } = useMarketDataStore.getState();
+    const marketData = wsManager.snapshot();
     const currentMinuteTimestamp = Math.floor(Date.now() / 1000 / 60) * 60;
     lastMinuteRef.current = currentMinuteTimestamp;
 
@@ -735,49 +735,24 @@ export default function MTMChartInline({ positions, theme = 'dark' }: MTMChartIn
       }
     }
 
-    // Subscribe to Zustand store — fires on EVERY state change (every WS tick)
-    const unsubscribe = useMarketDataStore.subscribe((state) => {
-      const { marketData } = state;
-
-      console.log('🔔 MTMChartInline: Subscription fired - marketData size:', marketData.size);
-
-      // Debug: Show what keys we have in marketData
-      if (marketData.size > 0) {
-        const keys = Array.from(marketData.keys());
-        console.log('📊 Available instrument keys in marketData:', keys);
-      }
-
+    // Subscribe to wsManager — fires on every tick for any key
+    const unsubscribe = wsManager.subscribeAll(() => {
       // Get fresh positions data from the ref (always up-to-date)
       const currentPositions = positionsRef.current;
       const instrumentKeys = new Set(currentPositions.map(p => p.instrumentKey));
       const callPositions = currentPositions.filter(p => p.optionType === 'CE');
       const putPositions = currentPositions.filter(p => p.optionType === 'PE');
 
-      console.log('📍 Chart tracking instruments:', Array.from(instrumentKeys));
-
-      // Debug: Check if our instrument keys are in marketData
-      instrumentKeys.forEach(key => {
-        const data = marketData.get(key);
-        if (data) {
-          console.log(`✅ Found data for ${key}: LTP=${data.ltp}`);
-        } else {
-          console.log(`❌ NO data for ${key}`);
-        }
-      });
-
       // Collect live LTPs for our instrument keys only
       const liveLTPs = new Map<string, number>();
       let hasAnyChange = false;
 
       instrumentKeys.forEach(key => {
-        const data = marketData.get(key);
+        const data = wsManager.get(key);
         if (data && data.ltp > 0) {
           liveLTPs.set(key, data.ltp);
           const prevLTP = prevLTPsRef.current.get(key);
-          if (prevLTP !== data.ltp) {
-            console.log(`📍 LTP changed for ${key}: ${prevLTP} → ${data.ltp}`);
-            hasAnyChange = true;
-          }
+          if (prevLTP !== data.ltp) hasAnyChange = true;
         }
       });
 

@@ -1290,8 +1290,8 @@ export default function Profile({ theme }: ProfileProps) {
 
       <div style={{
         padding: '0',
-        height: 'calc(100vh - 50px)',
-        marginTop: '50px',
+        height: 'calc(100vh - 80px)',
+        marginTop: '80px',
         background: bgColor,
         display: 'flex',
         flexDirection: 'column',

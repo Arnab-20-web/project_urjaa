@@ -3,6 +3,7 @@ import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-dat
 import '@glideapps/glide-data-grid/dist/index.css';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 import { useOptionChainWebSocket } from '../hooks/useOptionChainWebSocket';
+import { wsManager } from '../lib/WebSocketManager';
 import MTMAnalyzer, { Position as MTMPosition, INITIAL_STRATEGY_COUNT } from './MTMAnalyzer';
 import MTMChart from './MTMChart';
 import { Panel, Group, Separator } from 'react-resizable-panels';
@@ -209,9 +210,8 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     defaultTotalQty?: number;
   } | null>(null);
 
-  // Zustand store for market data (declared before useBasketOrder so the callback can read live LTPs)
+  // Zustand store — metadata only, tick data via wsManager
   const {
-    marketData,
     getInstrumentKeysForExpiry,
     setInstrumentKeysForExpiry,
   } = useMarketDataStore();
@@ -236,7 +236,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
 
     // Helper: build positions from live store data (always works, no async needed)
     const buildPositionsFromStore = () => {
-      const storeData = useMarketDataStore.getState().marketData;
+      const storeData = wsManager.snapshot() as Map<string, any>;
       return executedItems.map((item, i) => {
         const liveLTP = storeData.get(item.instrumentKey)?.ltp ?? 0;
         const entryLTP = item.price > 0 ? item.price : liveLTP;
@@ -294,7 +294,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
 
     (async () => {
       try {
-        const storeData = useMarketDataStore.getState().marketData;
+        const storeData = wsManager.snapshot() as Map<string, any>;
         // For each item, fetch option LTP (if price=0) and spot price in parallel
         const results = await Promise.all(
           executedItems.map(async (item) => {
@@ -334,7 +334,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
         );
 
         const newPositions: MTMPosition[] = results.map(({ item, entryLTP, entrySpotPrice, entryDateTime }, i) => {
-          const storeDataNow = useMarketDataStore.getState().marketData;
+          const storeDataNow = wsManager.snapshot() as Map<string, any>;
           const currentLTP = storeDataNow.get(item.instrumentKey)?.ltp ?? entryLTP;
           const optMd = storeDataNow.get(item.instrumentKey);
           const qty = item.lots * item.lotSize;
@@ -416,10 +416,9 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
   const [upstoxToken, setUpstoxToken] = useState<string>('');
   const [instrumentKeys, setInstrumentKeys] = useState<string[]>([]);
   const [instrumentMap, setInstrumentMap] = useState<Map<string, any>>(new Map());
-  const [spotLTPs, setSpotLTPs] = useState<{ [key: string]: number }>({});
-
   // Store market data by instrument and expiry
   const [expiryDataMap, setExpiryDataMap] = useState<Map<string, Map<number, any>>>(new Map());
+  const [spotLTPs, setSpotLTPs] = useState<{ [key: string]: number }>({});
 
   // Calculate ATM strikes for both instruments
   const atmStrikes = useMemo(() => {
@@ -450,11 +449,12 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     return Array.from(keysSet);
   }, [instrumentKeys, selectedInstruments, allMtmPositions]);
 
-  // WebSocket connection
+  // WebSocket connection — connect as soon as token is available so the
+  // connection is ready by the time instrument keys are resolved.
   const { isConnected } = useOptionChainWebSocket({
     token: upstoxToken,
     instrumentKeys: wsInstrumentKeys,
-    enabled: upstoxToken !== '' && wsInstrumentKeys.length > 0,
+    enabled: upstoxToken !== '',
   });
 
   // Define grid columns dynamically based on selected instruments and expiries
@@ -1079,112 +1079,80 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     fetchInitialData();
   }, [selectedInstruments]);
 
-  // Build expiry data map from WebSocket data (similar to SpreadAnalyzer)
+  // Subscribe to spot LTPs via wsManager — one subscription per instrument key
   useEffect(() => {
-    if (instrumentMap.size === 0 || data.length === 0) {
-      return;
-    }
-
-    // Build expiry data map for all expiries
-    const newExpiryDataMap = new Map<string, Map<number, any>>();
-
-    // Group instruments by expiry
-    instrumentMap.forEach((instrumentInfo, instrumentKey) => {
-      const { expiry, strike, optionType } = instrumentInfo;
-
-      if (!newExpiryDataMap.has(expiry)) {
-        newExpiryDataMap.set(expiry, new Map());
-      }
-
-      const strikeMap = newExpiryDataMap.get(expiry)!;
-
-      if (!strikeMap.has(strike)) {
-        strikeMap.set(strike, {
-          call_ltp: 0,
-          put_ltp: 0,
+    const unsubs = selectedInstruments
+      .filter(inst => !!inst.instrumentKey)
+      .map(inst => {
+        // Seed from cache
+        const cached = wsManager.get(inst.instrumentKey);
+        if (cached && cached.ltp > 0) {
+          setSpotLTPs(prev => prev[inst.instrumentKey] === cached.ltp ? prev : { ...prev, [inst.instrumentKey]: cached.ltp });
+        }
+        return wsManager.subscribe(inst.instrumentKey, (d) => {
+          if (d.ltp > 0) setSpotLTPs(prev => prev[inst.instrumentKey] === d.ltp ? prev : { ...prev, [inst.instrumentKey]: d.ltp });
         });
-      }
-
-      const strikeData = strikeMap.get(strike)!;
-      const marketDataForInstrument = marketData.get(instrumentKey);
-
-      if (marketDataForInstrument) {
-        if (optionType === 'CE') {
-          strikeData.call_ltp = marketDataForInstrument.ltp;
-        } else if (optionType === 'PE') {
-          strikeData.put_ltp = marketDataForInstrument.ltp;
-        }
-      }
-    });
-
-    setExpiryDataMap(newExpiryDataMap);
-
-    // Update data state with WebSocket values
-    const inst1 = selectedInstruments[0];
-    const inst2 = selectedInstruments[1];
-
-    setData(prevData => {
-      return prevData.map(row => {
-        const updatedRow = { ...row };
-
-        // Update Instrument 1 data
-        if (inst1?.expiries[0]) {
-          const expiryData = newExpiryDataMap.get(inst1.expiries[0]);
-          if (expiryData && expiryData.has(row.strike_price)) {
-            const strikeData = expiryData.get(row.strike_price)!;
-            if (strikeData.call_ltp > 0) updatedRow.inst1_exp1_call = strikeData.call_ltp;
-            if (strikeData.put_ltp > 0) updatedRow.inst1_exp1_put = strikeData.put_ltp;
-          }
-        }
-
-        if (inst1?.expiries[1]) {
-          const expiryData = newExpiryDataMap.get(inst1.expiries[1]);
-          if (expiryData && expiryData.has(row.strike_price)) {
-            const strikeData = expiryData.get(row.strike_price)!;
-            if (strikeData.call_ltp > 0) updatedRow.inst1_exp2_call = strikeData.call_ltp;
-            if (strikeData.put_ltp > 0) updatedRow.inst1_exp2_put = strikeData.put_ltp;
-          }
-        }
-
-        // Update Instrument 2 data
-        if (inst2?.expiries[0]) {
-          const expiryData = newExpiryDataMap.get(inst2.expiries[0]);
-          if (expiryData && expiryData.has(row.strike_price)) {
-            const strikeData = expiryData.get(row.strike_price)!;
-            if (strikeData.call_ltp > 0) updatedRow.inst2_exp1_call = strikeData.call_ltp;
-            if (strikeData.put_ltp > 0) updatedRow.inst2_exp1_put = strikeData.put_ltp;
-          }
-        }
-
-        if (inst2?.expiries[1]) {
-          const expiryData = newExpiryDataMap.get(inst2.expiries[1]);
-          if (expiryData && expiryData.has(row.strike_price)) {
-            const strikeData = expiryData.get(row.strike_price)!;
-            if (strikeData.call_ltp > 0) updatedRow.inst2_exp2_call = strikeData.call_ltp;
-            if (strikeData.put_ltp > 0) updatedRow.inst2_exp2_put = strikeData.put_ltp;
-          }
-        }
-
-        return updatedRow;
       });
-    });
+    return () => unsubs.forEach(u => u());
+  }, [selectedInstruments]);
 
-    // Extract spot LTPs for both instruments
-    const newSpotLTPs: { [key: string]: number } = { ...spotLTPs };
+  // Build expiry data map + merge row data via wsManager wildcard subscription
+  useEffect(() => {
+    if (instrumentMap.size === 0) return;
 
-    selectedInstruments.forEach(inst => {
-      if (inst.instrumentKey) {
-        const spotIndexKey = getSpotIndexKey(inst.instrumentKey);
-        const spotData = marketData.get(spotIndexKey);
-        if (spotData && spotData.ltp > 0) {
-          newSpotLTPs[inst.instrumentKey] = spotData.ltp;
+    const watchedKeys = new Set(instrumentMap.keys());
+
+    const runMerge = () => {
+      const newExpiryDataMap = new Map<string, Map<number, any>>();
+      instrumentMap.forEach((instrumentInfo, instrumentKey) => {
+        const { expiry, strike, optionType } = instrumentInfo;
+        if (!newExpiryDataMap.has(expiry)) newExpiryDataMap.set(expiry, new Map());
+        const strikeMap = newExpiryDataMap.get(expiry)!;
+        if (!strikeMap.has(strike)) strikeMap.set(strike, { call_ltp: 0, put_ltp: 0 });
+        const strikeData = strikeMap.get(strike)!;
+        const md = wsManager.get(instrumentKey);
+        if (md) {
+          if (optionType === 'CE') strikeData.call_ltp = md.ltp;
+          else if (optionType === 'PE') strikeData.put_ltp = md.ltp;
         }
-      }
+      });
+      setExpiryDataMap(newExpiryDataMap);
+
+      const inst1 = selectedInstruments[0];
+      const inst2 = selectedInstruments[1];
+      setData(prevData => prevData.map(row => {
+        const updatedRow = { ...row };
+        const applyExpiry = (expiry: string | undefined, callField: keyof typeof updatedRow, putField: keyof typeof updatedRow) => {
+          if (!expiry) return;
+          const expiryData = newExpiryDataMap.get(expiry);
+          if (!expiryData?.has(row.strike_price)) return;
+          const sd = expiryData.get(row.strike_price)!;
+          if (sd.call_ltp > 0) (updatedRow as any)[callField] = sd.call_ltp;
+          if (sd.put_ltp > 0) (updatedRow as any)[putField] = sd.put_ltp;
+        };
+        applyExpiry(inst1?.expiries[0], 'inst1_exp1_call', 'inst1_exp1_put');
+        applyExpiry(inst1?.expiries[1], 'inst1_exp2_call', 'inst1_exp2_put');
+        applyExpiry(inst2?.expiries[0], 'inst2_exp1_call', 'inst2_exp1_put');
+        applyExpiry(inst2?.expiries[1], 'inst2_exp2_call', 'inst2_exp2_put');
+        return updatedRow;
+      }));
+      setLastUpdate(new Date());
+    };
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsub = wsManager.subscribeAll((key) => {
+      if (!watchedKeys.has(key)) return;
+      if (!debounceTimer) debounceTimer = setTimeout(() => { debounceTimer = null; runMerge(); }, 50);
     });
 
-    setSpotLTPs(newSpotLTPs);
-    setLastUpdate(new Date());
-  }, [marketData, instrumentMap, selectedInstruments]);
+    runMerge(); // seed from snapshot
+
+    return () => {
+      unsub();
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instrumentMap, selectedInstruments]);
 
   // getCellContent callback for DataEditor
   const getCellContent = useCallback(
@@ -2145,23 +2113,22 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     setShowMtmDestinationModal(false);
     const now = Date.now();
     // Capture spot price — use the index keys already subscribed by this component
-    const storeData = useMarketDataStore.getState().marketData;
     const spotKey = getSpotIndexKey(
       selectedInstruments.find(i => getDisplayName(i.instrumentKey) === pendingMtmOrder.instrument)?.instrumentKey
       ?? selectedInstruments[0]?.instrumentKey ?? ''
     );
-    // Prefer historical spot price if captured, else fall back to live store
+    // Prefer historical spot price if captured, else fall back to live wsManager data
     const entrySpotPrice = pendingMtmOrder.histSpotPrice
-      ?? (spotKey ? (storeData.get(spotKey)?.ltp ?? undefined) : undefined);
+      ?? (spotKey ? (wsManager.get(spotKey)?.ltp ?? undefined) : undefined);
     const finalEntryDateTime = pendingMtmOrder.entryDateTime ?? now;
     const finalEntryLTP = (pendingMtmOrder.histLtp && pendingMtmOrder.histLtp > 0) ? pendingMtmOrder.histLtp : pendingMtmOrder.ltp;
-    // Use the freshest live LTP from market data store for currentLTP
-    const liveLTP = storeData.get(pendingMtmOrder.instrumentKey)?.ltp ?? pendingMtmOrder.ltp;
+    // Use the freshest live LTP from wsManager for currentLTP
+    const liveLTP = wsManager.get(pendingMtmOrder.instrumentKey)?.ltp ?? pendingMtmOrder.ltp;
     const qty = pendingMtmOrder.totalQty;
     const initialPnl = pendingMtmOrder.transactionType === 'BUY'
       ? (liveLTP - finalEntryLTP) * qty
       : (finalEntryLTP - liveLTP) * qty;
-    const optMd = storeData.get(pendingMtmOrder.instrumentKey);
+    const optMd = wsManager.get(pendingMtmOrder.instrumentKey);
     const position: MTMPosition = {
       id: `${now}-${Math.random()}`,
       instrument: pendingMtmOrder.instrument,
@@ -2308,12 +2275,14 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     }
   }, [data1, atmStrikes]);
 
-  // Scroll to ATM strike for Instrument 1 on initial load
+  // Scroll to ATM strike for Instrument 1 — only on first load, not on every WS tick
+  const hasScrolledToATM1 = useRef(false);
   useEffect(() => {
-    if (data1.length > 0 && atmStrikes[0] > 0 && !hasManuallyScrolled1.current) {
+    if (data1.length > 0 && atmStrikes[0] > 0 && !hasManuallyScrolled1.current && !hasScrolledToATM1.current) {
+      hasScrolledToATM1.current = true;
       scrollToATM1();
     }
-  }, [data1, atmStrikes, scrollToATM1]);
+  }, [data1.length, atmStrikes[0]]);
 
   // Function to scroll to ATM for Instrument 2
   const scrollToATM2 = useCallback(() => {
@@ -2347,12 +2316,14 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
     }
   }, [data2, atmStrikes]);
 
-  // Scroll to ATM strike for Instrument 2 on initial load
+  // Scroll to ATM strike for Instrument 2 — only on first load, not on every WS tick
+  const hasScrolledToATM2 = useRef(false);
   useEffect(() => {
-    if (data2.length > 0 && atmStrikes[1] > 0 && !hasManuallyScrolled2.current) {
+    if (data2.length > 0 && atmStrikes[1] > 0 && !hasManuallyScrolled2.current && !hasScrolledToATM2.current) {
+      hasScrolledToATM2.current = true;
       scrollToATM2();
     }
-  }, [data2, atmStrikes, scrollToATM2]);
+  }, [data2.length, atmStrikes[1]]);
 
   return (
     <div style={{
@@ -2360,7 +2331,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
       flexDirection: 'column',
       height: '100vh',
       background: bgColor,
-      paddingTop: '50px'
+      paddingTop: '80px'
     }}>
       {/* ── Auth Token Modal ── */}
       {showTokenModal && (
@@ -3390,7 +3361,7 @@ export default function RatioSpreadAnalyzer({ theme = 'dark', onNavigate }: Rati
 
             {/* ── 5-level Order Book with depth bars ── */}
             {(() => {
-              const md = marketData.get(orderDialogData.instrumentKey);
+              const md = wsManager.get(orderDialogData.instrumentKey);
               const quotes = md?.bidAskQuote ?? [];
               const divider = theme === 'dark' ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.07)';
 

@@ -919,7 +919,7 @@ export default function OIPane({ theme = 'dark' }: OIPaneProps) {
 
   return (
     <div style={{
-      background: bg, minHeight: '100vh', paddingTop: '50px',
+      background: bg, minHeight: '100vh', paddingTop: '80px',
       display: 'flex', flexDirection: 'column',
       fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
     }}>

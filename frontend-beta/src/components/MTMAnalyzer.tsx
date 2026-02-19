@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import DataEditor, { GridCellKind, GridColumn, Item } from '@glideapps/glide-data-grid';
 import '@glideapps/glide-data-grid/dist/index.css';
-import { useMarketDataStore } from '../stores/useMarketDataStore';
+import { wsManager } from '../lib/WebSocketManager';
 import AnalyzerPnL from './AnalyzerPnL';
 import { fetchMargin, MarginResult } from './BasketOrder';
 
@@ -235,8 +235,9 @@ export default function MTMAnalyzer({
     onStrategyCountChange?.(strategyNames.length);
   }, [strategyNames.length, onStrategyCountChange]);
 
-  // Zustand store for market data
-  const { marketData } = useMarketDataStore();
+  // Tick counter — incremented by wsManager subscription to trigger P&L re-renders.
+  // Using a counter avoids pulling the full Map into React state.
+  const [tickCount, setTickCount] = useState(0);
 
   // Load strategy positions + names from localStorage on mount
   useEffect(() => {
@@ -348,13 +349,12 @@ export default function MTMAnalyzer({
       setShowOrderDialog(true);
       setEntryPrice(orderData.ltp);
       // Pre-fill spot price using keys already subscribed by parent RatioSpreadAnalyzer
-      const storeData = useMarketDataStore.getState().marketData;
       const spotFromParent = spotInstrumentKeys
-        .map(k => storeData.get(k)?.ltp ?? 0)
+        .map(k => wsManager.get(k)?.ltp ?? 0)
         .find(v => v > 0) ?? 0;
       // Fallback to SPOT_KEY_MAP if parent keys not provided
       const fallbackKey = SPOT_KEY_MAP[orderData.instrument.toUpperCase()];
-      const spotLtp = spotFromParent > 0 ? spotFromParent : (fallbackKey ? (storeData.get(fallbackKey)?.ltp ?? 0) : 0);
+      const spotLtp = spotFromParent > 0 ? spotFromParent : (fallbackKey ? (wsManager.get(fallbackKey)?.ltp ?? 0) : 0);
       setDialogSpotPrice(spotLtp);
       if (orderData.defaultLotSize && orderData.defaultLotSize > 0) {
         setLotSize(orderData.defaultLotSize);
@@ -556,16 +556,16 @@ export default function MTMAnalyzer({
     ];
   }, [positions, measureText]);
 
-  // Helper: resolve LTP for a single position from marketData
+  // Helper: resolve LTP for a single position directly from wsManager (no React state dependency)
   const resolveLTP = useCallback((position: Position): number => {
-    const exactData = marketData.get(position.instrumentKey);
+    const exactData = wsManager.get(position.instrumentKey);
     if (exactData && exactData.ltp && exactData.ltp > 0) return exactData.ltp;
-    // Fallback fuzzy search
+    // Fallback fuzzy search through all cached keys
     let found = position.currentLTP;
     const strikeStr = position.strike.toString();
     const optionType = position.optionType;
     const instrumentName = position.instrument.toUpperCase();
-    marketData.forEach((data, key) => {
+    wsManager.snapshot().forEach((data, key) => {
       if (found !== position.currentLTP) return;
       if (key.includes('NSE_INDEX') || key.includes('BSE_INDEX')) return;
       if (key.includes(strikeStr) && key.includes(` ${optionType} `) && key.toUpperCase().includes(instrumentName)) {
@@ -573,11 +573,40 @@ export default function MTMAnalyzer({
       }
     });
     return found;
-  }, [marketData]);
+  }, []); // stable — reads from wsManager singleton directly
 
-  // Update LTP + P&L for ALL strategy tabs every tick — tabs never go stale in background
+  // Subscribe to wsManager ticks for all position keys — increment tickCount to trigger P&L update.
+  // Effect re-registers whenever positions change (new keys added/removed).
+  const allPositionKeysStr = useMemo(() => {
+    const keys = new Set<string>();
+    strategyPositions.forEach(tab => tab.forEach(p => keys.add(p.instrumentKey)));
+    return [...keys].sort().join(',');
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [strategyPositions]);
+
   useEffect(() => {
-    if (marketData.size === 0) return;
+    if (!allPositionKeysStr) return;
+    const keys = allPositionKeysStr.split(',').filter(Boolean);
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const unsubs = keys.map(key =>
+      wsManager.subscribe(key, () => {
+        if (!debounceTimer) {
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            setTickCount(c => c + 1);
+          }, 50);
+        }
+      })
+    );
+    return () => {
+      unsubs.forEach(u => u());
+      if (debounceTimer) clearTimeout(debounceTimer);
+    };
+  }, [allPositionKeysStr]);
+
+  // Update LTP + P&L for ALL strategy tabs every tick
+  useEffect(() => {
+    if (wsManager.snapshot().size === 0) return;
     setStrategyPositions(prev => {
       let anyTabChanged = false;
       const nextAll = prev.map((tabPositions, tabIdx) => {
@@ -601,7 +630,8 @@ export default function MTMAnalyzer({
       });
       return anyTabChanged ? nextAll : prev;
     });
-  }, [marketData, resolveLTP]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tickCount, resolveLTP]);
 
   // Monitor ALL tabs for TP/SL hits — runs even when a tab is in the background
   useEffect(() => {
@@ -626,11 +656,10 @@ export default function MTMAnalyzer({
       setTabTpslTriggeredAt(prev => { const next = [...prev]; next[tabIdx] = firedAt; return next; });
       onExitEvent?.({ tabIdx, timestamp: firedAt, kind: kind === 'TP' ? 'target' : 'sl', ...(kind === 'SL' && sl > 0 ? { slAmount: sl } : {}) });
       // Capture spot price at exit moment — prefer keys already subscribed by parent
-      const exitStoreData = useMarketDataStore.getState().marketData;
-      const exitSpotFromParent = spotInstrumentKeys.map(k => exitStoreData.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;
+      const exitSpotFromParent = spotInstrumentKeys.map(k => wsManager.get(k)?.ltp ?? 0).find(v => v > 0) ?? 0;
       const exitInstrument = tabPositions[0]?.instrument?.toUpperCase();
       const exitFallbackKey = exitInstrument ? SPOT_KEY_MAP[exitInstrument] : undefined;
-      const exitSpot = exitSpotFromParent > 0 ? exitSpotFromParent : (exitFallbackKey ? (exitStoreData.get(exitFallbackKey)?.ltp ?? null) : null);
+      const exitSpot = exitSpotFromParent > 0 ? exitSpotFromParent : (exitFallbackKey ? (wsManager.get(exitFallbackKey)?.ltp ?? null) : null);
       if (exitSpot) setTabExitSpotPrice(prev => { const next = [...prev]; next[tabIdx] = exitSpot; return next; });
 
       // Fire a top alert toast for every tab hit (active or background)
@@ -665,7 +694,7 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
-    const md = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey);
+    const md = wsManager.get(orderDialogData.instrumentKey);
     const liveLTPBuy = md?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
@@ -714,7 +743,7 @@ export default function MTMAnalyzer({
     console.log('MTMAnalyzer - Order data:', orderDialogData);
     console.log('MTMAnalyzer - Entry DateTime:', new Date(entryDateTime).toLocaleString());
 
-    const md = useMarketDataStore.getState().marketData.get(orderDialogData.instrumentKey);
+    const md = wsManager.get(orderDialogData.instrumentKey);
     const liveLTPSell = md?.ltp ?? entryPrice;
     const newPosition: Position = {
       id: `${Date.now()}-${Math.random()}`,
@@ -794,7 +823,7 @@ export default function MTMAnalyzer({
         const qty = pos.lotSize;
 
         // Current greeks from live market data
-        const liveData = marketData.get(pos.instrumentKey);
+        const liveData = wsManager.get(pos.instrumentKey);
         if (liveData) {
           const rawDelta = liveData.delta || 0;
           totalDelta += (isSell ? -1 : 1) * rawDelta * qty;
@@ -825,7 +854,7 @@ export default function MTMAnalyzer({
     });
 
     return result;
-  }, [groupedPositions, marketData]);
+  }, [groupedPositions, tickCount]);
 
   // Calculate P&L for each group
   const groupPnLs = useMemo(() => {
@@ -865,36 +894,30 @@ export default function MTMAnalyzer({
     return positions.reduce((sum, pos) => sum + pos.pnl, 0);
   }, [positions]);
 
-  // Margin state for active strategy positions
+  // Margin state for active strategy positions — manual refresh only
   const [posMargin, setPosMargin] = useState<MarginResult | null>(null);
   const [posMarginLoading, setPosMarginLoading] = useState(false);
-  const posMarginTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  useEffect(() => {
-    if (positions.length === 0) { setPosMargin(null); return; }
-    if (posMarginTimerRef.current) clearTimeout(posMarginTimerRef.current);
-    posMarginTimerRef.current = setTimeout(async () => {
-      setPosMarginLoading(true);
-      // Convert Position[] to BasketOrderItem-compatible shape for fetchMargin
-      const asItems = positions.map(p => ({
-        id: p.id,
-        instrument: p.instrument,
-        instrumentKey: p.instrumentKey,
-        strike: p.strike,
-        optionType: p.optionType,
-        expiry: p.expiry,
-        transactionType: p.transactionType,
-        lotSize: Math.round(p.totalQty / (p.lotSize || 1)),
-        lots: p.lotSize,
-        price: p.currentLTP,
-        orderType: 'MARKET' as const,
-        status: 'PENDING' as const,
-      }));
-      const result = await fetchMargin(asItems);
-      setPosMargin(result);
-      setPosMarginLoading(false);
-    }, 800);
-    return () => { if (posMarginTimerRef.current) clearTimeout(posMarginTimerRef.current); };
+  const refreshMargin = useCallback(async () => {
+    if (positions.length === 0) return;
+    setPosMarginLoading(true);
+    const asItems = positions.map(p => ({
+      id: p.id,
+      instrument: p.instrument,
+      instrumentKey: p.instrumentKey,
+      strike: p.strike,
+      optionType: p.optionType,
+      expiry: p.expiry,
+      transactionType: p.transactionType,
+      lotSize: Math.round(p.totalQty / (p.lotSize || 1)),
+      lots: p.lotSize,
+      price: p.currentLTP,
+      orderType: 'MARKET' as const,
+      status: 'PENDING' as const,
+    }));
+    const result = await fetchMargin(asItems);
+    setPosMargin(result);
+    setPosMarginLoading(false);
   }, [positions]);
 
   // Download: P&L CSV + chart PNG in a named folder (via sequential <a> clicks)
@@ -919,7 +942,7 @@ export default function MTMAnalyzer({
     });
 
     const greeksRows = positions.map(pos => {
-      const liveData = marketData.get(pos.instrumentKey);
+      const liveData = wsManager.get(pos.instrumentKey);
       const curDelta = liveData?.delta ?? 0;
       const curTheta = liveData?.theta ?? 0;
       const curVega = liveData?.vega ?? 0;
@@ -968,7 +991,7 @@ export default function MTMAnalyzer({
     csvLink.click();
     setTimeout(() => URL.revokeObjectURL(csvUrl), 10000);
 
-  }, [positions, strategyNames, activeStrategy, totalPnL, marketData]);
+  }, [positions, strategyNames, activeStrategy, totalPnL, tickCount]);
 
   // Dragging handlers
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -1077,6 +1100,10 @@ export default function MTMAnalyzer({
   const toastPortal = (
     <>
       <style>{`
+        @keyframes spin {
+          from { transform: rotate(0deg); }
+          to   { transform: rotate(360deg); }
+        }
         @keyframes mtm-toast-in {
           from { opacity: 0; transform: translateX(110%); }
           to   { opacity: 1; transform: translateX(0); }
@@ -1882,7 +1909,9 @@ export default function MTMAnalyzer({
                 const headerHeight = 40;
                 // In Greeks mode the DataGrid renders an extra group-header row (Delta/Theta/Vega/IV/Gamma labels)
                 // on top of the column header row — both are `headerHeight` tall, so account for both.
-                const gridHeight = headerHeight + (showGreeks ? headerHeight : 0) + (groupPositions.length * rowHeight);
+                // In Greeks mode add 1 extra row for the Positional Greeks summary
+                const pgRowCount = showGreeks ? 1 : 0;
+                const gridHeight = headerHeight + (showGreeks ? headerHeight : 0) + ((groupPositions.length + pgRowCount) * rowHeight);
 
                 return (
                   <div key={instrument} style={{
@@ -1934,9 +1963,72 @@ export default function MTMAnalyzer({
                           }
                         }}
                         getCellContent={([col, row]: Item): any => {
-                          const position = groupPositions[row];
                           const activeColumns = showGreeks ? greeksColumns : columns;
                           const column = activeColumns[col];
+
+                          // Last row in Greeks mode = Positional Greeks summary
+                          if (showGreeks && row === groupPositions.length) {
+                            const mutedColor = 'rgba(156,163,175,0.7)';
+                            const dc = (v: number) => v > 0 ? '#10b981' : v < 0 ? '#ef4444' : mutedColor;
+                            const ds = (v: number) => v >= 0 ? '+' : '';
+                            const colId = column?.id ?? '';
+                            const pgBg = { bgCell: theme === 'light' ? '#fffbeb' : '#1a1500', bgCellMedium: theme === 'light' ? '#fef3c7' : '#211c00' };
+
+                            if (colId === 'instrument') return { kind: GridCellKind.Text, data: 'Net Greeks', displayData: 'Net Greeks', allowOverlay: false, themeOverride: { textDark: '#f59e0b', ...pgBg } };
+                            if (['strike','lotSize','optionType','transactionType','entryPrice','currentLTP','pnl'].includes(colId)) return { kind: GridCellKind.Text, data: '', displayData: '', allowOverlay: false, themeOverride: pgBg };
+
+                            // Sum the raw displayed values per row — no sign flip, no lotSize multiplier —
+                            // so Net Greeks exactly matches what you see by adding up the individual rows.
+                            let sumEntryDelta = 0, sumCurDelta = 0;
+                            let sumEntryTheta = 0, sumCurTheta = 0;
+                            let sumEntryVega = 0,  sumCurVega = 0;
+                            let sumEntryGamma = 0, sumCurGamma = 0;
+                            let sumEntryIV = 0, sumCurIV = 0, entryIvN = 0, curIvN = 0;
+
+                            groupPositions.forEach(pos => {
+                              const live = wsManager.get(pos.instrumentKey);
+
+                              if (pos.entryDelta != null) sumEntryDelta += pos.entryDelta;
+                              if (pos.entryTheta != null) sumEntryTheta += pos.entryTheta;
+                              if (pos.entryVega  != null) sumEntryVega  += pos.entryVega;
+                              if (pos.entryGamma != null) sumEntryGamma += pos.entryGamma;
+                              if (pos.entryIV != null && pos.entryIV > 0) { sumEntryIV += pos.entryIV; entryIvN++; }
+
+                              if (live) {
+                                if (live.delta != null) sumCurDelta += live.delta;
+                                if (live.theta != null) sumCurTheta += live.theta;
+                                if (live.vega  != null) sumCurVega  += live.vega;
+                                if (live.gamma != null) sumCurGamma += live.gamma;
+                                if (live.iv && live.iv > 0) { sumCurIV += live.iv; curIvN++; }
+                              }
+                            });
+
+                            const avgEntryIV = entryIvN > 0 ? sumEntryIV / entryIvN : null;
+                            const avgCurIV   = curIvN   > 0 ? sumCurIV   / curIvN   : null;
+
+                            const cellMap: Record<string, { val: string; color: string }> = {
+                              deltaEntry:   { val: sumEntryDelta.toFixed(2), color: mutedColor },
+                              deltaCurrent: { val: sumCurDelta.toFixed(2),   color: sumCurDelta >= 0 ? '#10b981' : '#ef4444' },
+                              deltaDiff:    { val: `${ds(sumCurDelta-sumEntryDelta)}${(sumCurDelta-sumEntryDelta).toFixed(2)}`, color: dc(sumCurDelta-sumEntryDelta) },
+                              thetaEntry:   { val: sumEntryTheta.toFixed(2), color: mutedColor },
+                              thetaCurrent: { val: sumCurTheta.toFixed(2),   color: sumCurTheta >= 0 ? '#10b981' : '#ef4444' },
+                              thetaDiff:    { val: `${ds(sumCurTheta-sumEntryTheta)}${(sumCurTheta-sumEntryTheta).toFixed(2)}`, color: dc(sumCurTheta-sumEntryTheta) },
+                              vegaEntry:    { val: sumEntryVega.toFixed(2),  color: mutedColor },
+                              vegaCurrent:  { val: sumCurVega.toFixed(2),    color: sumCurVega >= 0 ? '#3b82f6' : '#ef4444' },
+                              vegaDiff:     { val: `${ds(sumCurVega-sumEntryVega)}${(sumCurVega-sumEntryVega).toFixed(2)}`, color: dc(sumCurVega-sumEntryVega) },
+                              gammaEntry:   { val: sumEntryGamma.toFixed(4), color: mutedColor },
+                              gammaCurrent: { val: sumCurGamma.toFixed(4),   color: sumCurGamma >= 0 ? '#06b6d4' : '#ef4444' },
+                              gammaDiff:    { val: `${ds(sumCurGamma-sumEntryGamma)}${(sumCurGamma-sumEntryGamma).toFixed(4)}`, color: dc(sumCurGamma-sumEntryGamma) },
+                              ivEntry:      { val: avgEntryIV != null ? `${avgEntryIV.toFixed(2)}%` : '—', color: mutedColor },
+                              ivCurrent:    { val: avgCurIV   != null ? `${avgCurIV.toFixed(2)}%`   : '—', color: '#8b5cf6' },
+                              ivDiff:       { val: avgEntryIV != null && avgCurIV != null ? `${ds(avgCurIV-avgEntryIV)}${(avgCurIV-avgEntryIV).toFixed(2)}%` : '—', color: avgEntryIV != null && avgCurIV != null ? dc(avgCurIV-avgEntryIV) : mutedColor },
+                            };
+                            const cell = cellMap[colId];
+                            if (cell) return { kind: GridCellKind.Text, data: cell.val, displayData: cell.val, allowOverlay: false, themeOverride: { ...pgBg, textDark: cell.color } };
+                            return { kind: GridCellKind.Text, data: '', displayData: '', allowOverlay: false, themeOverride: pgBg };
+                          }
+
+                          const position = groupPositions[row];
 
                           if (!position || !column || !column.id) {
                             return {
@@ -1948,6 +2040,11 @@ export default function MTMAnalyzer({
                           }
 
                           const columnId = column.id;
+                          // SELL rows get an amber/orange tinted background; BUY rows stay default
+                          const isSellRow = position.transactionType === 'SELL';
+                          const sellBg = isSellRow
+                            ? { bgCell: theme === 'light' ? '#fffbeb' : '#2a1f00', bgCellMedium: theme === 'light' ? '#fef3c7' : '#33280a' }
+                            : {};
 
                           if (columnId === 'instrument') {
                             return {
@@ -1955,6 +2052,7 @@ export default function MTMAnalyzer({
                               data: position.instrument,
                               displayData: position.instrument,
                               allowOverlay: false,
+                              themeOverride: { ...sellBg },
                             };
                           }
 
@@ -1964,6 +2062,7 @@ export default function MTMAnalyzer({
                               data: position.strike,
                               displayData: position.strike.toString(),
                               allowOverlay: false,
+                              themeOverride: { ...sellBg },
                             };
                           }
 
@@ -1973,6 +2072,7 @@ export default function MTMAnalyzer({
                               data: position.lotSize,
                               displayData: position.lotSize.toString(),
                               allowOverlay: false,
+                              themeOverride: { ...sellBg },
                             };
                           }
 
@@ -1982,6 +2082,7 @@ export default function MTMAnalyzer({
                               data: position.expiry,
                               displayData: position.expiry,
                               allowOverlay: false,
+                              themeOverride: { ...sellBg },
                             };
                           }
 
@@ -1992,6 +2093,7 @@ export default function MTMAnalyzer({
                               displayData: position.optionType,
                               allowOverlay: false,
                               themeOverride: {
+                                ...sellBg,
                                 textDark: position.optionType === 'CE' ? '#3b82f6' : '#ef4444',
                               },
                             };
@@ -2004,6 +2106,7 @@ export default function MTMAnalyzer({
                               displayData: position.transactionType,
                               allowOverlay: false,
                               themeOverride: {
+                                ...sellBg,
                                 textDark: position.transactionType === 'BUY' ? '#10b981' : '#ef4444',
                               },
                             };
@@ -2015,9 +2118,7 @@ export default function MTMAnalyzer({
                               data: position.entryLTP,
                               displayData: `₹${position.entryLTP.toFixed(2)}`,
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: '#3b82f6',
-                              },
+                              themeOverride: { ...sellBg, textDark: '#3b82f6' },
                             };
                           }
 
@@ -2028,9 +2129,7 @@ export default function MTMAnalyzer({
                               data: spot ? spot.toFixed(2) : '—',
                               displayData: spot ? spot.toFixed(2) : '—',
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: spot ? '#facc15' : '#4b5563',
-                              },
+                              themeOverride: { ...sellBg, textDark: spot ? '#facc15' : '#4b5563' },
                             };
                           }
 
@@ -2046,9 +2145,7 @@ export default function MTMAnalyzer({
                               data: dateStr,
                               displayData: dateStr,
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: '#8b5cf6',
-                              },
+                              themeOverride: { ...sellBg, textDark: '#8b5cf6' },
                             };
                           }
 
@@ -2064,9 +2161,7 @@ export default function MTMAnalyzer({
                               data: timeStr,
                               displayData: timeStr,
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: '#8b5cf6',
-                              },
+                              themeOverride: { ...sellBg, textDark: '#8b5cf6' },
                             };
                           }
 
@@ -2076,6 +2171,7 @@ export default function MTMAnalyzer({
                               data: position.currentLTP,
                               displayData: `₹${position.currentLTP.toFixed(2)}`,
                               allowOverlay: false,
+                              themeOverride: { ...sellBg },
                             };
                           }
 
@@ -2087,9 +2183,7 @@ export default function MTMAnalyzer({
                               data: position.pnl.toFixed(2),
                               displayData: `${pnlSign}₹${position.pnl.toFixed(2)}`,
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: pnlColor,
-                              },
+                              themeOverride: { ...sellBg, textDark: pnlColor },
                             };
                           }
 
@@ -2099,9 +2193,7 @@ export default function MTMAnalyzer({
                               data: '×',
                               displayData: '×',
                               allowOverlay: false,
-                              themeOverride: {
-                                textDark: '#ef4444',
-                              },
+                              themeOverride: { ...sellBg, textDark: '#ef4444' },
                               cursor: 'pointer',
                             };
                           }
@@ -2112,7 +2204,7 @@ export default function MTMAnalyzer({
                               columnId === 'vegaEntry'  || columnId === 'vegaCurrent'  || columnId === 'vegaDiff'  ||
                               columnId === 'ivEntry'    || columnId === 'ivCurrent'    || columnId === 'ivDiff'    ||
                               columnId === 'gammaEntry' || columnId === 'gammaCurrent' || columnId === 'gammaDiff') {
-                            const liveData = marketData.get(position.instrumentKey);
+                            const liveData = wsManager.get(position.instrumentKey);
                             const isSell = position.transactionType === 'SELL';
                             const qty = position.lotSize;
 
@@ -2160,8 +2252,17 @@ export default function MTMAnalyzer({
                                 : greekKey === 'iv'     ? '#8b5cf6'
                                 : (currentVal >= 0 ? '#06b6d4' : '#ef4444');
                             } else if (isDiff && diffVal != null) {
-                              displayStr = `${diffVal >= 0 ? '+' : ''}${fmt(diffVal)}`;
-                              textColor = diffVal > 0 ? '#10b981' : diffVal < 0 ? '#ef4444' : subtleTextColor;
+                              let effectiveDiff: number;
+                              if (isSell && (greekKey === 'delta' || greekKey === 'theta') && rawEntry != null && rawCurrent != null) {
+                                // For SELL delta: abs increasing → moving away from zero → bad → negative/red
+                                // For SELL theta: abs increasing (e.g. 85→100) → more decay cost → bad → negative/red
+                                const absDiff = Math.abs(rawCurrent) - Math.abs(rawEntry);
+                                effectiveDiff = -absDiff;
+                              } else {
+                                effectiveDiff = diffVal;
+                              }
+                              displayStr = `${effectiveDiff >= 0 ? '+' : ''}${fmt(effectiveDiff)}`;
+                              textColor = effectiveDiff > 0 ? '#10b981' : effectiveDiff < 0 ? '#ef4444' : subtleTextColor;
                             }
 
                             return {
@@ -2169,7 +2270,7 @@ export default function MTMAnalyzer({
                               data: displayStr,
                               displayData: displayStr,
                               allowOverlay: false,
-                              themeOverride: { textDark: textColor },
+                              themeOverride: { ...sellBg, textDark: textColor },
                             };
                           }
 
@@ -2178,11 +2279,12 @@ export default function MTMAnalyzer({
                             data: '',
                             displayData: '',
                             allowOverlay: false,
+                            themeOverride: { ...sellBg },
                           };
                         }}
                         columns={showGreeks ? greeksColumns : columns}
                         freezeColumns={showGreeks ? 5 : 6}
-                        rows={groupPositions.length}
+                        rows={groupPositions.length + pgRowCount}
                         width="100%"
                         height="100%"
                         rowHeight={rowHeight}
@@ -2219,64 +2321,6 @@ export default function MTMAnalyzer({
                     </div>
 
                     {/* Positional Greeks Summary Row — flat columns matching greeksColumns layout */}
-                    {showGreeks && (() => {
-                      const pg = groupPositionalGreeks[instrument];
-                      if (!pg) return null;
-                      const mutedColor = 'rgba(156, 163, 175, 0.7)';
-                      const dc = (v: number) => v > 0 ? '#10b981' : v < 0 ? '#ef4444' : mutedColor;
-                      const ds = (v: number) => v >= 0 ? '+' : '';
-                      // Flat cells matching greeksColumns exactly:
-                      // label(463) | deltaEntry(68) deltaCurrent(68) deltaDiff(65)
-                      //            | thetaEntry(68) thetaCurrent(68) thetaDiff(65)
-                      //            | vegaEntry(68)  vegaCurrent(68)  vegaDiff(65)
-                      //            | ivEntry(68)    ivCurrent(68)    ivDiff(65)
-                      //            | gammaEntry(72) gammaCurrent(72) gammaDiff(68)
-                      const flatCells: { val: string; color: string; width: number }[] = [
-                        { val: 'Positional Greeks', color: '#f59e0b', width: 463 },
-                        { val: pg.entryDelta !== 0 ? pg.entryDelta.toFixed(2) : '—', color: mutedColor, width: 68 },
-                        { val: pg.delta !== 0 ? pg.delta.toFixed(2) : '—', color: pg.delta >= 0 ? '#10b981' : '#ef4444', width: 68 },
-                        { val: pg.entryDelta !== 0 && pg.delta !== 0 ? `${ds(pg.delta - pg.entryDelta)}${(pg.delta - pg.entryDelta).toFixed(2)}` : '—', color: dc(pg.delta - pg.entryDelta), width: 65 },
-                        { val: pg.entryTheta !== 0 ? pg.entryTheta.toFixed(2) : '—', color: mutedColor, width: 68 },
-                        { val: pg.theta !== 0 ? pg.theta.toFixed(2) : '—', color: pg.theta >= 0 ? '#10b981' : '#ef4444', width: 68 },
-                        { val: pg.entryTheta !== 0 && pg.theta !== 0 ? `${ds(pg.theta - pg.entryTheta)}${(pg.theta - pg.entryTheta).toFixed(2)}` : '—', color: dc(pg.theta - pg.entryTheta), width: 65 },
-                        { val: pg.entryVega !== 0 ? pg.entryVega.toFixed(2) : '—', color: mutedColor, width: 68 },
-                        { val: pg.vega !== 0 ? pg.vega.toFixed(2) : '—', color: pg.vega >= 0 ? '#3b82f6' : '#ef4444', width: 68 },
-                        { val: pg.entryVega !== 0 && pg.vega !== 0 ? `${ds(pg.vega - pg.entryVega)}${(pg.vega - pg.entryVega).toFixed(2)}` : '—', color: dc(pg.vega - pg.entryVega), width: 65 },
-                        { val: pg.entryIV > 0 ? `${pg.entryIV.toFixed(2)}%` : '—', color: mutedColor, width: 68 },
-                        { val: pg.iv > 0 ? `${pg.iv.toFixed(2)}%` : '—', color: '#8b5cf6', width: 68 },
-                        { val: pg.entryIV > 0 && pg.iv > 0 ? `${ds(pg.iv - pg.entryIV)}${(pg.iv - pg.entryIV).toFixed(2)}%` : '—', color: dc(pg.iv - pg.entryIV), width: 65 },
-                        { val: pg.entryGamma !== 0 ? pg.entryGamma.toFixed(4) : '—', color: mutedColor, width: 72 },
-                        { val: pg.gamma !== 0 ? pg.gamma.toFixed(4) : '—', color: pg.gamma >= 0 ? '#06b6d4' : '#ef4444', width: 72 },
-                        { val: pg.entryGamma !== 0 && pg.gamma !== 0 ? `${ds(pg.gamma - pg.entryGamma)}${(pg.gamma - pg.entryGamma).toFixed(4)}` : '—', color: dc(pg.gamma - pg.entryGamma), width: 68 },
-                      ];
-                      return (
-                        <div style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          borderTop: `1px solid ${cardBorder}`,
-                          background: theme === 'light' ? 'rgba(245, 158, 11, 0.06)' : 'rgba(245, 158, 11, 0.08)',
-                          height: '36px',
-                          overflow: 'hidden',
-                        }}>
-                          {flatCells.map((cell, i) => (
-                            <div key={i} style={{
-                              width: `${cell.width}px`,
-                              minWidth: `${cell.width}px`,
-                              padding: '0 6px',
-                              borderRight: i < flatCells.length - 1 ? `1px solid ${cardBorder}` : 'none',
-                              fontSize: '12px',
-                              fontWeight: i === 0 ? '600' : '700',
-                              color: cell.color,
-                              whiteSpace: 'nowrap',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                            }}>
-                              {cell.val}
-                            </div>
-                          ))}
-                        </div>
-                      );
-                    })()}
                   </div>
                 );
               })}
@@ -2427,8 +2471,26 @@ export default function MTMAnalyzer({
             overflowX: 'auto',
             height: '46px',
           }}>
+            {/* Margin label + refresh button */}
+            <div style={{ padding: '0 10px 0 14px', borderRight: `1px solid ${cardBorder}`, height: '100%', display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+              <span style={{ fontSize: '10px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.8px', textTransform: 'uppercase' }}>Margin</span>
+              <button
+                onClick={refreshMargin}
+                disabled={posMarginLoading || positions.length === 0}
+                title="Refresh margin"
+                style={{
+                  background: 'transparent', border: 'none', cursor: posMarginLoading || positions.length === 0 ? 'not-allowed' : 'pointer',
+                  padding: '2px', display: 'flex', alignItems: 'center', justifyContent: 'center', opacity: posMarginLoading || positions.length === 0 ? 0.4 : 1,
+                }}
+              >
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke={subtleTextColor} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
+                  style={{ animation: posMarginLoading ? 'spin 1s linear infinite' : 'none' }}>
+                  <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                </svg>
+              </button>
+            </div>
             {posMarginLoading ? (
-              <span style={{ fontSize: '11px', color: subtleTextColor, fontStyle: 'italic', padding: '0 16px' }}>Fetching margin…</span>
+              <span style={{ fontSize: '11px', color: subtleTextColor, fontStyle: 'italic', padding: '0 16px' }}>Fetching…</span>
             ) : posMargin ? (() => {
               const m = posMargin.margins?.[0];
               const fmt = (v: number) => v >= 1000 ? `₹${(v / 1000).toFixed(2)}K` : `₹${v.toFixed(2)}`;
@@ -2440,24 +2502,19 @@ export default function MTMAnalyzer({
                 { label: 'REQUIRED', value: fmt(posMargin.required_margin), accent: true },
                 { label: 'TOTAL', value: fmt(posMargin.final_margin), accent: true },
               ];
-              return (
-                <>
-                  <div style={{ padding: '0 14px', borderRight: `1px solid ${cardBorder}`, height: '100%', display: 'flex', alignItems: 'center', flexShrink: 0 }}>
-                    <span style={{ fontSize: '10px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.8px', textTransform: 'uppercase' }}>Margin</span>
-                  </div>
-                  {cells.map((c, i) => (
-                    <div key={c.label} style={{
-                      display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
-                      padding: '0 16px', height: '100%', flexShrink: 0,
-                      borderRight: i < cells.length - 1 ? `1px solid ${cardBorder}` : 'none',
-                    }}>
-                      <span style={{ fontSize: '9px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '2px' }}>{c.label}</span>
-                      <span style={{ fontSize: '13px', fontWeight: '700', color: c.accent ? '#3b82f6' : textColor, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
-                    </div>
-                  ))}
-                </>
-              );
-            })() : null}
+              return cells.map((c, i) => (
+                <div key={c.label} style={{
+                  display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
+                  padding: '0 16px', height: '100%', flexShrink: 0,
+                  borderRight: i < cells.length - 1 ? `1px solid ${cardBorder}` : 'none',
+                }}>
+                  <span style={{ fontSize: '9px', fontWeight: '700', color: subtleTextColor, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '2px' }}>{c.label}</span>
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: c.accent ? '#3b82f6' : textColor, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
+                </div>
+              ));
+            })() : (
+              <span style={{ fontSize: '11px', color: subtleTextColor, padding: '0 14px' }}>Click ↺ to fetch</span>
+            )}
           </div>
         )}
 

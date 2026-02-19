@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
+import { useState, useCallback, useRef } from 'react';
 
 // ── Execute Destination Modal ──────────────────────────────────────────────────
 interface ExecuteDestinationModalProps {
@@ -284,20 +284,14 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrde
   const [collapsed, setCollapsed] = useState(false);
   const [margin, setMargin] = useState<MarginResult | null>(null);
   const [marginLoading, setMarginLoading] = useState(false);
-  const marginTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Re-fetch margin whenever pending items change (debounced 600ms)
-  useEffect(() => {
+  const refreshMargin = useCallback(async () => {
     const pending = items.filter(i => i.status === 'PENDING');
-    if (pending.length === 0) { setMargin(null); return; }
-    if (marginTimerRef.current) clearTimeout(marginTimerRef.current);
-    marginTimerRef.current = setTimeout(async () => {
-      setMarginLoading(true);
-      const result = await fetchMargin(items);
-      setMargin(result);
-      setMarginLoading(false);
-    }, 600);
-    return () => { if (marginTimerRef.current) clearTimeout(marginTimerRef.current); };
+    if (pending.length === 0) return;
+    setMarginLoading(true);
+    const result = await fetchMargin(items);
+    setMargin(result);
+    setMarginLoading(false);
   }, [items]);
 
   const bg      = isDark ? '#111114' : '#ffffff';
@@ -338,6 +332,10 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrde
         @keyframes basket-slide-down {
           from { transform: translateX(-50%) translateY(-100%); opacity: 0; }
           to   { transform: translateX(-50%) translateY(0);     opacity: 1; }
+        }
+        @keyframes spin {
+          from { transform: rotate(0deg); }
+          to   { transform: rotate(360deg); }
         }
       `}</style>
 
@@ -480,46 +478,63 @@ export function BasketOrderPanel({ items, isDark, onClose, onRemove, onCloseOrde
               )}
             </div>
 
-            {/* Margin strip — broker-terminal style */}
-            {(margin || marginLoading) && (
-              <div style={{
-                padding: '8px 20px',
-                borderTop: `1px solid ${border}`,
-                background: isDark ? 'rgba(59,130,246,0.04)' : 'rgba(59,130,246,0.03)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0',
-                flexShrink: 0,
-                overflowX: 'auto',
-              }}>
-                {marginLoading ? (
-                  <span style={{ fontSize: '11px', color: subtle, fontStyle: 'italic' }}>Fetching margin…</span>
-                ) : margin ? (() => {
-                  const fmt = (v: number) => v >= 1000
-                    ? `₹${(v / 1000).toFixed(2)}K`
-                    : `₹${v.toFixed(2)}`;
-                  const cells: { label: string; value: string; highlight?: boolean }[] = [
-                    { label: 'SPAN', value: fmt(margin.margins?.[0]?.span_margin ?? 0) },
-                    { label: 'EXPOSURE', value: fmt(margin.margins?.[0]?.exposure_margin ?? 0) },
-                    { label: 'EQUITY', value: fmt(margin.margins?.[0]?.equity_margin ?? 0) },
-                    { label: 'PREMIUM', value: fmt(margin.margins?.[0]?.net_buy_premium ?? 0) },
-                    { label: 'REQUIRED', value: fmt(margin.required_margin), highlight: true },
-                    { label: 'TOTAL', value: fmt(margin.final_margin), highlight: true },
-                  ];
-                  return cells.map((c, i) => (
-                    <div key={c.label} style={{
-                      display: 'flex', flexDirection: 'column', alignItems: 'center',
-                      padding: '0 14px',
-                      borderRight: i < cells.length - 1 ? `1px solid ${border}` : 'none',
-                      flexShrink: 0,
-                    }}>
-                      <span style={{ fontSize: '9px', fontWeight: '700', color: subtle, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '1px' }}>{c.label}</span>
-                      <span style={{ fontSize: '12px', fontWeight: '700', color: c.highlight ? '#3b82f6' : text, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
-                    </div>
-                  ));
-                })() : null}
+            {/* Margin strip — manual refresh */}
+            <div style={{
+              borderTop: `1px solid ${border}`,
+              background: isDark ? 'rgba(59,130,246,0.04)' : 'rgba(59,130,246,0.03)',
+              display: 'flex',
+              alignItems: 'center',
+              flexShrink: 0,
+              overflowX: 'auto',
+              height: '40px',
+            }}>
+              {/* Margin label + refresh button */}
+              <div style={{ padding: '0 10px 0 14px', borderRight: `1px solid ${border}`, height: '100%', display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                <span style={{ fontSize: '10px', fontWeight: '700', color: subtle, letterSpacing: '0.8px', textTransform: 'uppercase' }}>Margin</span>
+                <button
+                  onClick={refreshMargin}
+                  disabled={marginLoading || items.filter(i => i.status === 'PENDING').length === 0}
+                  title="Refresh margin"
+                  style={{
+                    background: 'transparent', border: 'none',
+                    cursor: marginLoading || items.filter(i => i.status === 'PENDING').length === 0 ? 'not-allowed' : 'pointer',
+                    padding: '2px', display: 'flex', alignItems: 'center',
+                    opacity: marginLoading || items.filter(i => i.status === 'PENDING').length === 0 ? 0.4 : 1,
+                  }}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke={subtle} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"
+                    style={{ animation: marginLoading ? 'spin 1s linear infinite' : 'none' }}>
+                    <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                  </svg>
+                </button>
               </div>
-            )}
+              {marginLoading ? (
+                <span style={{ fontSize: '11px', color: subtle, fontStyle: 'italic', padding: '0 14px' }}>Fetching…</span>
+              ) : margin ? (() => {
+                const fmt = (v: number) => v >= 1000 ? `₹${(v / 1000).toFixed(2)}K` : `₹${v.toFixed(2)}`;
+                const cells: { label: string; value: string; highlight?: boolean }[] = [
+                  { label: 'SPAN', value: fmt(margin.margins?.[0]?.span_margin ?? 0) },
+                  { label: 'EXPOSURE', value: fmt(margin.margins?.[0]?.exposure_margin ?? 0) },
+                  { label: 'EQUITY', value: fmt(margin.margins?.[0]?.equity_margin ?? 0) },
+                  { label: 'PREMIUM', value: fmt(margin.margins?.[0]?.net_buy_premium ?? 0) },
+                  { label: 'REQUIRED', value: fmt(margin.required_margin), highlight: true },
+                  { label: 'TOTAL', value: fmt(margin.final_margin), highlight: true },
+                ];
+                return cells.map((c, i) => (
+                  <div key={c.label} style={{
+                    display: 'flex', flexDirection: 'column', alignItems: 'center',
+                    padding: '0 14px',
+                    borderRight: i < cells.length - 1 ? `1px solid ${border}` : 'none',
+                    flexShrink: 0,
+                  }}>
+                    <span style={{ fontSize: '9px', fontWeight: '700', color: subtle, letterSpacing: '0.6px', textTransform: 'uppercase', marginBottom: '1px' }}>{c.label}</span>
+                    <span style={{ fontSize: '12px', fontWeight: '700', color: c.highlight ? '#3b82f6' : text, fontVariantNumeric: 'tabular-nums' }}>{c.value}</span>
+                  </div>
+                ));
+              })() : (
+                <span style={{ fontSize: '11px', color: subtle, padding: '0 14px' }}>Click ↺ to fetch</span>
+              )}
+            </div>
 
             {/* Footer */}
             <div style={{
