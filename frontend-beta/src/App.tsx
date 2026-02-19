@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import alphaHedgeLogo from './assets/alpha round blue.png'
 import Navbar from './components/Navbar'
 import IndexTicker from './components/IndexTicker'
 import Home from './components/Home'
@@ -11,10 +10,9 @@ import RatioSpreadAnalyzer from './components/RatioSpreadAnalyzer'
 import Profile from './components/Profile'
 import OIPane from './components/OIPane'
 import MTMAnalyzerPage from './components/MTMAnalyzerPage'
-import OIAnalyzer from './components/OIAnalyzer'
 
 export type AnalyzerTab = 'spread' | 'ratiospread' | 'exposure'
-export type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm' | 'oianalyzer'
+export type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm'
 
 function App() {
   const [currentView, setCurrentView] = useState<ViewType>('home')
@@ -93,8 +91,6 @@ function App() {
         return <MTMAnalyzerPage theme={theme} />
       case 'oipane':
         return <OIPane theme={theme} />
-      case 'oianalyzer':
-        return <OIAnalyzer theme={theme} />
       default:
         return <Home theme={theme} />
     }
@@ -116,26 +112,6 @@ function App() {
       />
       <IndexTicker theme={theme} />
       {renderView()}
-
-      {/* Watermark — fixed bottom-right, all views */}
-      <div style={{
-        position: 'fixed',
-        bottom: '16px',
-        right: '16px',
-        zIndex: 9999,
-        pointerEvents: 'none',
-        opacity: 0.65,
-      }}>
-        <img
-          src={alphaHedgeLogo}
-          alt="AlphaHedge"
-          style={{
-            width: '42px',
-            height: '42px',
-            objectFit: 'contain',
-          }}
-        />
-      </div>
     </div>
   )
 }

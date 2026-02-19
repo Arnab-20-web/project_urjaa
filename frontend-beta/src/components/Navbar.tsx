@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import alphaHedgeLogo from '../assets/alpha white (2).jpg.jpeg';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 
 function isMarketOpen(): boolean {
@@ -12,7 +11,7 @@ function isMarketOpen(): boolean {
   return currentTime >= marketOpen && currentTime <= marketClose;
 }
 
-type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm' | 'oianalyzer';
+type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm';
 
 interface NavbarProps {
   currentView: ViewType;
@@ -80,40 +79,24 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
     }}>
       {/* Logo and Navigation Links */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem' }}>
-        {/* Logo */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          <img
-            src={alphaHedgeLogo}
-            alt="Optionology Logo"
-            style={{
-              height: '36px',
-              width: 'auto',
-              borderRadius: '0',
-              objectFit: 'contain',
-              border: 'none',
-              boxShadow: 'none'
-            }}
-          />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                backgroundColor: isLive ? '#22c55e' : '#ef4444',
-                boxShadow: isLive ? '0 0 6px #22c55e' : '0 0 6px #ef4444'
-              }}></span>
-              <span style={{
-                fontSize: '10px',
-                fontWeight: '500',
-                color: isLive ? '#22c55e' : '#ef4444',
-                textTransform: 'uppercase',
-                letterSpacing: '0.5px'
-              }}>
-                {isLive ? 'Live' : 'Offline'}
-              </span>
-            </div>
-          </div>
+        {/* Live/Offline Indicator */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <span style={{
+            width: '6px',
+            height: '6px',
+            borderRadius: '50%',
+            backgroundColor: isLive ? '#22c55e' : '#ef4444',
+            boxShadow: isLive ? '0 0 6px #22c55e' : '0 0 6px #ef4444'
+          }}></span>
+          <span style={{
+            fontSize: '10px',
+            fontWeight: '500',
+            color: isLive ? '#22c55e' : '#ef4444',
+            textTransform: 'uppercase',
+            letterSpacing: '0.5px'
+          }}>
+            {isLive ? 'Live' : 'Offline'}
+          </span>
         </div>
         {/* Navigation Links */}
         <div style={{
@@ -252,28 +235,6 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
             boxShadow: currentView === 'mtm' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
           }}>
             MTM
-          </button>
-          <button onClick={() => onNavigate('oianalyzer')} style={{
-            color: currentView === 'oianalyzer' ? textColor : subtleTextColor,
-            textDecoration: 'none',
-            fontSize: '13px',
-            fontWeight: '500',
-            padding: '8px 14px',
-            borderRadius: '6px',
-            background: currentView === 'oianalyzer'
-              ? theme === 'light'
-                ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.04) 100%)'
-                : 'linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.08) 100%)'
-              : 'transparent',
-            backdropFilter: currentView === 'oianalyzer' ? 'blur(10px)' : 'none',
-            transition: 'all 0.2s ease',
-            border: currentView === 'oianalyzer'
-              ? theme === 'light' ? '1px solid rgba(0, 0, 0, 0.12)' : '1px solid rgba(255, 255, 255, 0.12)'
-              : '1px solid transparent',
-            cursor: 'pointer',
-            boxShadow: currentView === 'oianalyzer' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
-          }}>
-            OI Analyzer
           </button>
           <button onClick={() => onNavigate('profile')} style={{
             color: currentView === 'profile' ? textColor : subtleTextColor,
