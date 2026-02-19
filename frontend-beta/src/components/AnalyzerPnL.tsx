@@ -92,7 +92,7 @@ const SPOT_KEY_MAP: Record<string, string> = {
   SENSEX: 'BSE_INDEX|SENSEX',
 };
 
-const SPOT_COLORS = ['#e2e8f0', '#fb923c', '#818cf8', '#34d399', '#f472b6'];
+const SPOT_COLORS = ['#e2e8f0', '#fb923c', '#818cf8', '#34d399', '#f472b6', '#facc15', '#38bdf8', '#f43f5e'];
 
 // Per-strategy MTM line colors (distinct from spot colors)
 const STRATEGY_COLORS = ['#3b82f6', '#a855f7', '#06b6d4', '#f97316', '#10b981', '#f43f5e'];
@@ -287,6 +287,10 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
   type SeriesSpec = { label: string; positions: Position[]; color: string; lineWidth: number; priceLineVisible: boolean };
   const seriesSpecsRef = useRef<SeriesSpec[]>([]);
 
+  // High / Low price lines for the primary MTM series
+  const highLineRef = useRef<ReturnType<IChartApi['addSeries']> | null>(null);
+  const lowLineRef = useRef<ReturnType<IChartApi['addSeries']> | null>(null);
+
   // Per-series MTM line data (for live append): index mirrors strategySeriesRef
   const strategyMtmDataRef = useRef<LineData[][]>([]);
   // Total MTM line data (unused but kept for compat)
@@ -406,6 +410,8 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
     }
     spotSeriesRef.current.forEach(s => { try { chart.removeSeries(s); } catch {} });
     spotSeriesRef.current.clear();
+    if (highLineRef.current) { try { chart.removeSeries(highLineRef.current); } catch {} highLineRef.current = null; }
+    if (lowLineRef.current) { try { chart.removeSeries(lowLineRef.current); } catch {} lowLineRef.current = null; }
     prevTimestampsRef.current.clear();
     prevLTPsRef.current.clear();
     lastMinuteSecRef.current = 0;
@@ -669,12 +675,12 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
         // ── Baseline series ──
         const series = chart.addSeries(BaselineSeries, {
           baseValue: { type: 'price', price: 0 },
-          topLineColor: '#22c55e',
-          topFillColor1: 'rgba(34,197,94,0.25)',
-          topFillColor2: 'rgba(34,197,94,0.05)',
+          topLineColor: '#26c6da',
+          topFillColor1: 'rgba(38,198,218,0.28)',
+          topFillColor2: 'rgba(38,198,218,0.06)',
           bottomLineColor: '#ef4444',
-          bottomFillColor1: 'rgba(239,68,68,0.05)',
-          bottomFillColor2: 'rgba(239,68,68,0.25)',
+          bottomFillColor1: 'rgba(239,68,68,0.06)',
+          bottomFillColor2: 'rgba(239,68,68,0.28)',
           lineWidth: spec.lineWidth as 1 | 2 | 3 | 4,
           title: spec.label,
           priceScaleId: 'right',
@@ -739,27 +745,75 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
       // ── Spot line series (overlay, no axis) ───────────────────────────────
       const startSec = ist915ForDate(earliestEntry);
       const builtSpotToggles: SeriesToggle[] = [];
-      spotEntries.forEach(({ name, key, color }, index) => {
+      spotEntries.forEach(({ name, key }, index) => {
         const candles = candlesMap.get(key);
         if (!candles || candles.length === 0) return;
         const spotData = spotCandlesToLine(candles, startSec);
         if (spotData.length === 0) return;
 
+        const spotColor = SPOT_COLORS[index % SPOT_COLORS.length];
         const spotSeries = chart.addSeries(LineSeries, {
-          color,
+          color: spotColor,
           lineWidth: 1,
           title: `${name} Spot`,
           priceScaleId: `spot_${index}`,
           lastValueVisible: true,
           priceLineVisible: false,
           crosshairMarkerVisible: true,
-          lineStyle: LineStyle.Solid,
+          lineStyle: LineStyle.Dashed,
         });
         spotSeries.setData(spotData);
         spotSeries.priceScale().applyOptions({ scaleMargins: { top: 0.02, bottom: 0.65 } });
         spotSeriesRef.current.set(key, spotSeries);
-        builtSpotToggles.push({ label: `${name} Spot`, color, kind: 'spot', idx: index, visible: true });
+        builtSpotToggles.push({ label: `${name} Spot`, color: spotColor, kind: 'spot', idx: index, visible: true });
       });
+
+      // ── High / Low horizontal price lines ────────────────────────────────
+      // Use the first (primary) MTM series data to find session high and low
+      const primaryMtmData = strategyMtmDataRef.current[0] ?? [];
+      if (primaryMtmData.length > 0) {
+        const allValues = primaryMtmData.map(d => d.value as number);
+        const sessionHigh = Math.max(...allValues);
+        const sessionLow = Math.min(...allValues);
+
+        // High line — teal dashed
+        if (highLineRef.current) { try { chart.removeSeries(highLineRef.current); } catch {} highLineRef.current = null; }
+        if (lowLineRef.current) { try { chart.removeSeries(lowLineRef.current); } catch {} lowLineRef.current = null; }
+
+        const highSeries = chart.addSeries(LineSeries, {
+          color: '#26c6da',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceScaleId: 'right',
+          lastValueVisible: true,
+          priceLineVisible: false,
+          crosshairMarkerVisible: false,
+          title: 'High',
+        });
+        highSeries.setData([
+          { time: primaryMtmData[0].time, value: sessionHigh },
+          { time: primaryMtmData[primaryMtmData.length - 1].time, value: sessionHigh },
+        ]);
+        highSeries.priceScale().applyOptions({ scaleMargins: mtmScaleMargins });
+        highLineRef.current = highSeries as unknown as ReturnType<IChartApi['addSeries']>;
+
+        const lowSeries = chart.addSeries(LineSeries, {
+          color: '#ef4444',
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceScaleId: 'right',
+          lastValueVisible: true,
+          priceLineVisible: false,
+          crosshairMarkerVisible: false,
+          title: 'Low',
+        });
+        lowSeries.setData([
+          { time: primaryMtmData[0].time, value: sessionLow },
+          { time: primaryMtmData[primaryMtmData.length - 1].time, value: sessionLow },
+        ]);
+        lowSeries.priceScale().applyOptions({ scaleMargins: mtmScaleMargins });
+        lowLineRef.current = lowSeries as unknown as ReturnType<IChartApi['addSeries']>;
+      }
 
       // Populate toggle state
       const builtMtmToggles: SeriesToggle[] = seriesSpecs.map((spec, idx) => ({
@@ -992,6 +1046,21 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
             });
           }
         });
+        // Update High / Low lines from primary (idx=0) MTM data
+        const primaryData = strategyMtmDataRef.current[0];
+        if (primaryData && primaryData.length > 0 && (highLineRef.current || lowLineRef.current)) {
+          const vals = primaryData.map(d => d.value as number);
+          const hi = Math.max(...vals);
+          const lo = Math.min(...vals);
+          const firstT = primaryData[0].time;
+          const lastT = primaryData[primaryData.length - 1].time;
+          if (highLineRef.current) {
+            try { (highLineRef.current as any).setData([{ time: firstT, value: hi }, { time: lastT, value: hi }]); } catch {}
+          }
+          if (lowLineRef.current) {
+            try { (lowLineRef.current as any).setData([{ time: firstT, value: lo }, { time: lastT, value: lo }]); } catch {}
+          }
+        }
         pendingMtm.clear();
         pendingSpot.forEach((ltp, sk) => {
           const series = spotSeriesRef.current.get(sk);
@@ -1151,6 +1220,47 @@ export default function AnalyzerPnL({ positions, allStrategies, strategyId, stra
 
     const interval = setInterval(handle, 500);
     return () => clearInterval(interval);
+  }, []);
+
+  // ── High / Low lines — auto-adjust to visible time range ─────────────────────
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    const updateHighLow = () => {
+      const highSeries = highLineRef.current as any;
+      const lowSeries = lowLineRef.current as any;
+      if (!highSeries || !lowSeries) return;
+
+      const primaryData = strategyMtmDataRef.current[0];
+      if (!primaryData || primaryData.length === 0) return;
+
+      // Get the currently visible time range (in UTC seconds)
+      const visibleRange = chart.timeScale().getVisibleRange();
+      if (!visibleRange) return;
+
+      const fromSec = visibleRange.from as number;
+      const toSec = visibleRange.to as number;
+
+      // Filter MTM data to only points within the visible window
+      const visible = primaryData.filter(d => {
+        const t = d.time as number;
+        return t >= fromSec && t <= toSec;
+      });
+      if (visible.length === 0) return;
+
+      const vals = visible.map(d => d.value as number);
+      const hi = Math.max(...vals);
+      const lo = Math.min(...vals);
+      const firstT = visible[0].time;
+      const lastT = visible[visible.length - 1].time;
+
+      try { highSeries.setData([{ time: firstT, value: hi }, { time: lastT, value: hi }]); } catch {}
+      try { lowSeries.setData([{ time: firstT, value: lo }, { time: lastT, value: lo }]); } catch {}
+    };
+
+    chart.timeScale().subscribeVisibleTimeRangeChange(updateHighLow);
+    return () => { chart.timeScale().unsubscribeVisibleTimeRangeChange(updateHighLow); };
   }, []);
 
   // ── JSX ──────────────────────────────────────────────────────────────────────
