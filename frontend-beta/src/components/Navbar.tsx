@@ -11,7 +11,7 @@ function isMarketOpen(): boolean {
   return currentTime >= marketOpen && currentTime <= marketClose;
 }
 
-type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm';
+type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm' | 'oianalyzer';
 
 interface NavbarProps {
   currentView: ViewType;
@@ -235,6 +235,28 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
             boxShadow: currentView === 'mtm' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
           }}>
             MTM
+          </button>
+          <button onClick={() => onNavigate('oianalyzer')} style={{
+            color: currentView === 'oianalyzer' ? textColor : subtleTextColor,
+            textDecoration: 'none',
+            fontSize: '13px',
+            fontWeight: '500',
+            padding: '8px 14px',
+            borderRadius: '6px',
+            background: currentView === 'oianalyzer'
+              ? theme === 'light'
+                ? 'linear-gradient(135deg, rgba(0, 0, 0, 0.08) 0%, rgba(0, 0, 0, 0.04) 100%)'
+                : 'linear-gradient(135deg, rgba(255, 255, 255, 0.15) 0%, rgba(255, 255, 255, 0.08) 100%)'
+              : 'transparent',
+            backdropFilter: currentView === 'oianalyzer' ? 'blur(10px)' : 'none',
+            transition: 'all 0.2s ease',
+            border: currentView === 'oianalyzer'
+              ? theme === 'light' ? '1px solid rgba(0, 0, 0, 0.12)' : '1px solid rgba(255, 255, 255, 0.12)'
+              : '1px solid transparent',
+            cursor: 'pointer',
+            boxShadow: currentView === 'oianalyzer' ? '0 2px 8px rgba(0, 0, 0, 0.2)' : 'none'
+          }}>
+            OI Analyzer
           </button>
           <button onClick={() => onNavigate('profile')} style={{
             color: currentView === 'profile' ? textColor : subtleTextColor,

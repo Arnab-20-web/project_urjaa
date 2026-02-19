@@ -54,6 +54,7 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
   const [exposureData, setExposureData] = useState<Map<number, ExposureData>>(new Map());
   const [spotPrice, setSpotPrice] = useState<number>(0);
   const [isCalculating, setIsCalculating] = useState(false);
+  const runCalculationRef = useRef<((spot: number) => void) | null>(null);
 
   const lotSize = getLotSize(instrumentKey);
   const spotIndexKey = getSpotIndexKey(instrumentKey);
@@ -151,26 +152,39 @@ export const useOptionChainExposure = ({ strikeInstruments, enabled, instrumentK
       console.log(`🔄 Worker calculating exposures: ${strikesWithData}/${strikeInstruments.length} strikes | Spot: ₹${currentSpot.toFixed(2)} | Lot: ${lotSize}`);
     };
 
+    // Store ref so the spot-price watcher effect can trigger recalculation
+    runCalculationRef.current = runCalculation;
+
     // Subscribe to all watched keys — schedule a debounced recalculation on any tick
+    // Fix: always read spot from wsManager directly to avoid stale closure
     const unsub = wsManager.subscribeAll((key) => {
       if (!watchedKeys.has(key)) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        const spot = wsManager.get(spotIndexKey)?.ltp ?? spotPrice;
-        runCalculation(spot);
+        const spot = wsManager.get(spotIndexKey)?.ltp || 0;
+        if (spot > 0) runCalculation(spot);
       }, 250); // 250ms debounce — worker runs at most 4×/sec
     });
 
-    // Run immediately with existing data
-    const currentSpot = wsManager.get(spotIndexKey)?.ltp ?? spotPrice;
+    // Run immediately with existing data (spot may already be cached)
+    const currentSpot = wsManager.get(spotIndexKey)?.ltp || 0;
     if (currentSpot > 0) runCalculation(currentSpot);
 
     return () => {
+      runCalculationRef.current = null;
       unsub();
       if (debounceTimer) clearTimeout(debounceTimer);
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabled, strikeInstruments, spotIndexKey, lotSize]);
+
+  // When spot price state updates (from the WS spot subscriber above), re-run
+  // calculation in case the seed above was skipped because spot wasn't ready yet.
+  useEffect(() => {
+    if (spotPrice > 0 && runCalculationRef.current) {
+      runCalculationRef.current(spotPrice);
+    }
+  }, [spotPrice]);
 
   return {
     exposureData,

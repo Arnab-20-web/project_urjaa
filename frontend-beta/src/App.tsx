@@ -10,9 +10,10 @@ import RatioSpreadAnalyzer from './components/RatioSpreadAnalyzer'
 import Profile from './components/Profile'
 import OIPane from './components/OIPane'
 import MTMAnalyzerPage from './components/MTMAnalyzerPage'
+import OIAnalyzer from './components/OIAnalyzer'
 
 export type AnalyzerTab = 'spread' | 'ratiospread' | 'exposure'
-export type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm'
+export type ViewType = 'home' | 'dashboard' | 'analyzer' | 'optionchain' | 'profile' | 'oipane' | 'mtm' | 'oianalyzer'
 
 function App() {
   const [currentView, setCurrentView] = useState<ViewType>('home')
@@ -91,6 +92,8 @@ function App() {
         return <MTMAnalyzerPage theme={theme} />
       case 'oipane':
         return <OIPane theme={theme} />
+      case 'oianalyzer':
+        return <OIAnalyzer theme={theme} />
       default:
         return <Home theme={theme} />
     }
