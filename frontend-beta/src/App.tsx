@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import alphaHedgeLogo from './assets/alpha round blue.png'
 import Navbar from './components/Navbar'
 import IndexTicker from './components/IndexTicker'
 import Home from './components/Home'
@@ -115,6 +116,26 @@ function App() {
       />
       <IndexTicker theme={theme} />
       {renderView()}
+
+      {/* Watermark — fixed bottom-right, all views */}
+      <div style={{
+        position: 'fixed',
+        bottom: '16px',
+        right: '16px',
+        zIndex: 9999,
+        pointerEvents: 'none',
+        opacity: 0.65,
+      }}>
+        <img
+          src={alphaHedgeLogo}
+          alt="AlphaHedge"
+          style={{
+            width: '42px',
+            height: '42px',
+            objectFit: 'contain',
+          }}
+        />
+      </div>
     </div>
   )
 }
