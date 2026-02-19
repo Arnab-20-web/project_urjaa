@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import alphaHedgeLogo from '../assets/alpha white (2).jpg.jpeg';
 import { useMarketDataStore } from '../stores/useMarketDataStore';
 
 function isMarketOpen(): boolean {
@@ -80,40 +79,24 @@ export default function Navbar({ currentView, onNavigate, isMcxEnabled, onMcxTog
     }}>
       {/* Logo and Navigation Links */}
       <div style={{ display: 'flex', alignItems: 'center', gap: '1.5rem' }}>
-        {/* Logo */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-          <img
-            src={alphaHedgeLogo}
-            alt="Optionology Logo"
-            style={{
-              height: '36px',
-              width: 'auto',
-              borderRadius: '0',
-              objectFit: 'contain',
-              border: 'none',
-              boxShadow: 'none'
-            }}
-          />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <span style={{
-                width: '6px',
-                height: '6px',
-                borderRadius: '50%',
-                backgroundColor: isLive ? '#22c55e' : '#ef4444',
-                boxShadow: isLive ? '0 0 6px #22c55e' : '0 0 6px #ef4444'
-              }}></span>
-              <span style={{
-                fontSize: '10px',
-                fontWeight: '500',
-                color: isLive ? '#22c55e' : '#ef4444',
-                textTransform: 'uppercase',
-                letterSpacing: '0.5px'
-              }}>
-                {isLive ? 'Live' : 'Offline'}
-              </span>
-            </div>
-          </div>
+        {/* Live/Offline Indicator */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <span style={{
+            width: '6px',
+            height: '6px',
+            borderRadius: '50%',
+            backgroundColor: isLive ? '#22c55e' : '#ef4444',
+            boxShadow: isLive ? '0 0 6px #22c55e' : '0 0 6px #ef4444'
+          }}></span>
+          <span style={{
+            fontSize: '10px',
+            fontWeight: '500',
+            color: isLive ? '#22c55e' : '#ef4444',
+            textTransform: 'uppercase',
+            letterSpacing: '0.5px'
+          }}>
+            {isLive ? 'Live' : 'Offline'}
+          </span>
         </div>
         {/* Navigation Links */}
         <div style={{
